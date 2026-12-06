@@ -5,9 +5,9 @@ Amazon.ae Deal Hunter + Personal Watchlist Price Tracker
 Pipeline:
 1. Scrape deal pages on Amazon.ae with Playwright (collects while scrolling for virtualized grids).
 2. Scrape personal public Amazon.ae Wishlist (WATCHLIST_URL) and alert immediately on any price/stock change.
-3. Keep price history in SQLite (detects real drops, not just "was" prices).
-4. Numeric pre-filter in Python (discount % and drop vs. 30-day median).
-5. Gemini reviews only the survivors (structured output, answers by id).
+3. Keep price history in SQLite (30-day & up to 365-day windows; detects real drops vs. inflated "was" prices).
+4. Numeric pre-filter + seller check in Python (discount %, drop vs. 30d/365d median, Amazon seller option).
+5. Gemini reviews only the survivors with seller & historical context (structured output, answers by id).
 6. Telegram alerts (HTML-escaped, with photo when available).
 
 Usage:
@@ -16,7 +16,7 @@ Usage:
     python amazon_deals_hunter.py --debug      # save screenshot + HTML of pages that fail into ./debug
 
 Required env vars: GEMINI_API_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
-Optional env vars: WATCHLIST_URL, plus see Config.from_env()
+Optional env vars: WATCHLIST_URL, AMAZON_ONLY, plus see Config.from_env()
 """
 from __future__ import annotations
 
@@ -56,15 +56,17 @@ class Config:
     telegram_chat_id: str
     watchlist_url: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
+    amazon_only: bool = False        # when True, require Amazon as seller (except warehouse)
     min_discount: float = 15.0       # explicit discount % needed to become a candidate
-    hist_drop_pct: float = 20.0      # drop vs. own 30-day median needed to become a candidate
+    hist_drop_pct: float = 15.0      # drop vs. own 30-day (or 365-day) median needed to become a candidate
     hist_min_samples: int = 5        # minimum price samples before the history signal is trusted
+    hist_year_days: int = 365        # retain & evaluate price history up to 1 year
     redrop_pct: float = 10.0         # re-review an item if price fell this much since last review
     review_ttl_days: int = 5         # re-review rejected items after this many days
-    min_ai_score: int = 5            # minimum Gemini score (1-10) to alert
+    min_ai_score: int = 6            # minimum Gemini score (1-10) to alert
     max_per_page: int = 100
     max_ai_items: int = 200          # cap on items sent to Gemini per run
-    ai_batch_size: int = 40
+    ai_batch_size: int = 50
     max_alerts_per_run: int = 15
     page_retries: int = 2
     headless: bool = True
@@ -91,20 +93,28 @@ class Config:
             except ValueError:
                 raise SystemExit(f"Invalid value for {name}: {raw!r}")
 
-        dry = dry_run or os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
+        def flag(name: str, default: bool = False) -> bool:
+            raw = os.environ.get(name)
+            if raw is None or not raw.strip():
+                return default
+            return raw.strip().lower() in ("1", "true", "yes", "on")
+
+        dry = dry_run or flag("DRY_RUN", False)
         return cls(
             gemini_api_key=req("GEMINI_API_KEY"),
             telegram_token=os.environ.get("TELEGRAM_TOKEN", "") if dry else req("TELEGRAM_TOKEN"),
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "") if dry else req("TELEGRAM_CHAT_ID"),
             watchlist_url=os.environ.get("WATCHLIST_URL", "").strip(),
             gemini_model=os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite",
+            amazon_only=flag("AMAZON_ONLY", False),
             min_discount=num("MIN_DISCOUNT", 15.0),
             hist_drop_pct=num("HIST_DROP_PCT", 15.0),
             hist_min_samples=num("HIST_MIN_SAMPLES", 5, int),
+            hist_year_days=num("HIST_YEAR_DAYS", 365, int),
             redrop_pct=num("REDROP_PCT", 10.0),
             review_ttl_days=num("REVIEW_TTL_DAYS", 5, int),
-            min_ai_score=num("MIN_AI_SCORE", 7, int),
-            max_per_page=num("MAX_PER_PAGE", 50, int),
+            min_ai_score=num("MIN_AI_SCORE", 6, int),
+            max_per_page=num("MAX_PER_PAGE", 100, int),
             max_ai_items=num("MAX_AI_ITEMS", 200, int),
             ai_batch_size=num("AI_BATCH_SIZE", 50, int),
             max_alerts_per_run=num("MAX_ALERTS_PER_RUN", 15, int),
@@ -145,8 +155,12 @@ class Deal:
     discount_pct: float | None = None
     condition: str = ""
     image: str = ""
+    sold_by_amazon: bool | None = None
     hist_median: float | None = None
     hist_drop_pct: float | None = None
+    year_median: float | None = None
+    year_drop_pct: float | None = None
+    year_min: float | None = None
     id: int = -1
 
 
@@ -183,16 +197,38 @@ _TEXT_PRICE_RE = re.compile(
     re.I,
 )
 _BADGE_RE = re.compile(r"(?:[-−–]\s*(\d{1,2})\s*%)|(?:(\d{1,2})\s*%\s*off)", re.I)
+_NOISE_TITLE_RE = re.compile(r"^\s*(?:\d{1,2}\s*%\s*off|ends\s+in|deal\s+of\s+the\s+day|lightning\s+deal)\b", re.I)
 _COND_RE = re.compile(
     r"(Used\s*[-–]\s*(?:Like New|Very Good|Good|Acceptable)|Open[- ]box|Renewed|Refurbished|Pre-?owned)",
     re.I,
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
+_AMAZON_SELLER_RE = re.compile(
+    r"(?:sold\s+by\s+amazon(?:\.ae)?|dispatched\s+from\s+and\s+sold\s+by\s+amazon(?:\.ae)?|"
+    r"ships\s+from\s+and\s+sold\s+by\s+amazon(?:\.ae)?|يُباع\s+بواسطة\s+أمازون|يباع\s+بواسطة\s+أمازون)",
+    re.I,
+)
+_OTHER_SELLER_RE = re.compile(
+    r"(?:sold\s+by\s+(?!amazon\b)[a-z0-9][a-z0-9 .,&'-]{1,40}|يُباع\s+بواسطة\s+(?!أمازون)[^\n]{2,40})",
+    re.I,
+)
+
 
 def clean_text(s: str | None) -> str:
     s = _CTRL_RE.sub(" ", s or "")
     return re.sub(r"\s+", " ", s).strip()
+
+
+def detect_seller_is_amazon(text: str, target_kind: str) -> bool | None:
+    if target_kind == "warehouse":
+        return True
+    t = text or ""
+    if _AMAZON_SELLER_RE.search(t):
+        return True
+    if _OTHER_SELLER_RE.search(t):
+        return False
+    return None
 
 
 def parse_price(s: str | None) -> float | None:
@@ -223,6 +259,7 @@ def first_meaningful_line(text: str | None) -> str:
         if (
             len(line) >= 12
             and not re.match(r"^(AED|Dhs?|درهم|[-−–]?\d)", line, re.I)
+            and not _NOISE_TITLE_RE.match(line)
             and "sponsored" not in line.lower()
         ):
             return line
@@ -260,9 +297,11 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
 
     raw_text = raw.get("text") or ""
     text = clean_text(raw_text)
-    title = clean_text(raw.get("title"))
-    if len(title) < 5:
-        title = first_meaningful_line(raw_text)
+    cand_title = clean_text(raw.get("title"))
+    if target.kind == "deals" and (len(cand_title) < 8 or _NOISE_TITLE_RE.match(cand_title)):
+        title = first_meaningful_line(raw_text) or clean_text(raw.get("img_alt")) or cand_title
+    else:
+        title = cand_title if len(cand_title) >= 5 else first_meaningful_line(raw_text)
     if len(title) < 5:
         return None
     title = title[:160]
@@ -289,6 +328,7 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
 
     cond = _COND_RE.search(text)
     image = raw.get("image") or ""
+    sold_by_amz = detect_seller_is_amazon(raw_text, target.kind)
     return Deal(
         key=deal_key(url),
         source=target.name,
@@ -300,6 +340,7 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
         discount_pct=discount,
         condition=clean_text(cond.group(1)) if cond else "",
         image=image if image.startswith("http") else "",
+        sold_by_amazon=sold_by_amz,
     )
 
 
@@ -424,14 +465,14 @@ class Store:
             (key, title, url, last_price, min_price, max_price, in_stock, now),
         )
 
-    def price_stats(self, key: str, now: float, days: int = 30) -> tuple[float | None, int]:
+    def price_stats(self, key: str, now: float, days: int = 30) -> tuple[float | None, float | None, int]:
         rows = self.db.execute(
             "SELECT price FROM prices WHERE key=? AND ts>=?", (key, now - days * 86400)
         ).fetchall()
         if not rows:
-            return None, 0
+            return None, None, 0
         values = [r["price"] for r in rows]
-        return statistics.median(values), len(values)
+        return statistics.median(values), min(values), len(values)
 
     def record_price(self, d: Deal, now: float) -> None:
         self.db.execute(
@@ -462,7 +503,7 @@ class Store:
             (now, price, now, price, key),
         )
 
-    def prune(self, now: float, price_days: int = 90, product_days: int = 180) -> None:
+    def prune(self, now: float, price_days: int = 365, product_days: int = 365) -> None:
         self.db.execute("DELETE FROM prices WHERE ts<?", (now - price_days * 86400,))
         self.db.execute("DELETE FROM products WHERE last_seen<?", (now - product_days * 86400,))
         self.db.commit()
@@ -507,14 +548,18 @@ class Store:
 # Candidate selection
 # --------------------------------------------------------------------------- #
 def is_candidate(d: Deal, cfg: Config) -> bool:
-    """Cheap numeric filter: the AI only sees items that show a real numeric signal."""
+    """Cheap numeric + seller filter: the AI only sees items that pass criteria."""
     if d.price is None:
+        return False
+    if cfg.amazon_only and d.kind != "warehouse" and d.sold_by_amazon is False:
         return False
     if d.kind == "warehouse":
         return True
     if (d.discount_pct or 0) >= cfg.min_discount:
         return True
     if (d.hist_drop_pct or 0) >= cfg.hist_drop_pct:
+        return True
+    if (d.year_drop_pct or 0) >= cfg.hist_drop_pct:
         return True
     return False
 
@@ -556,9 +601,10 @@ els => els.map(e => {
     asin: e.getAttribute('data-asin') || '',
     href: a ? a.getAttribute('href') : null,
     title: titleEl ? titleEl.innerText : (img ? (img.alt || '') : ''),
+    img_alt: img ? (img.alt || '') : '',
     price: priceEl ? priceEl.textContent : '',
     old_price: oldEl ? oldEl.textContent : '',
-    text: (e.innerText || '').slice(0, 800),
+    text: (e.innerText || '').slice(0, 1000),
     image: img ? (img.currentSrc || img.src || '') : ''
   };
 })
@@ -815,15 +861,18 @@ def build_system_prompt(cfg: Config) -> str:
     return f"""You are a skeptical deal analyst for Amazon.ae (United Arab Emirates, prices in AED).
 You receive a JSON list of products scraped from Amazon.ae. Each item has:
   id, section, title, price_aed, was_price_aed, discount_pct (shown on the page),
-  vs_30d_median_pct (how much cheaper than this product's own 30-day median price, measured by us),
+  sold_by_amazon (true if sold by Amazon.ae, false if third-party seller, omitted if unknown),
+  vs_30d_median_pct (drop % vs. own 30-day median price measured by us),
+  vs_365d_median_pct (drop % vs. own up-to-1-year median price measured by us),
+  year_min_aed (lowest observed price up to 1 year in our DB),
   condition (used / renewed / open-box, when present).
 
 Return ONLY the products that are genuinely good deals, each with a score from 1 to 10 and a short reason.
 
 Approve a product only if ALL of these hold:
-1. The price is clearly attractive: discount_pct >= {cfg.min_discount:g}, or vs_30d_median_pct shows a real drop, or the absolute price is exceptional for what the product is.
-2. The product has real value: a known brand or a clearly useful item. Skip cheap accessories (cables, cases, screen protectors), no-name brands and filler items.
-3. Be skeptical of inflated "was" prices: a big discount_pct with vs_30d_median_pct near zero or negative probably means a fake reference price, so score it low. A drop confirmed by vs_30d_median_pct deserves a higher score.
+1. Reasonable & attractive price: discount_pct >= {cfg.min_discount:g}, or vs_30d_median_pct / vs_365d_median_pct shows a real drop, or the absolute price is clearly strong for the product.
+2. Check if price is logical against historical context: if vs_365d_median_pct is strongly negative (much higher than historical price) or discount_pct relies on an inflated "was" price without real drop, score low or reject. Drops confirmed by vs_30d_median_pct or vs_365d_median_pct merit higher scores.
+3. Seller & value: prefer known brands and clear utility. Skip cheap accessories (cables, cases, screen protectors), no-name brands and filler items. If sold_by_amazon is false, be extra cautious about price fairness.
 4. Warehouse, used and renewed items need a strong deal; mention the condition in the reason. Skip 'Acceptable' condition unless the discount is extreme.
 5. If nothing qualifies, return an empty list.
 
@@ -839,7 +888,10 @@ def to_ai_item(d: Deal) -> dict:
         "price_aed": d.price,
         "was_price_aed": d.old_price,
         "discount_pct": d.discount_pct,
+        "sold_by_amazon": d.sold_by_amazon,
         "vs_30d_median_pct": d.hist_drop_pct,
+        "vs_365d_median_pct": d.year_drop_pct,
+        "year_min_aed": d.year_min,
         "condition": d.condition or None,
     }
     return {k: v for k, v in item.items() if v is not None}
@@ -905,10 +957,16 @@ def format_message(d: Deal, v: Verdict, cfg: Config) -> str:
         f"📦 <b>{esc(d.title)}</b>",
         f"💰 {esc(price_line)}",
     ]
+    if d.sold_by_amazon is True:
+        lines.append("🏪 البائع: أمازون")
+    elif d.sold_by_amazon is False:
+        lines.append("🛒 البائع: طرف ثالث")
     if d.discount_pct:
         lines.append(f"🏷️ خصم {d.discount_pct:g}%")
     if d.hist_drop_pct and d.hist_drop_pct >= 5:
         lines.append(f"📉 أقل من متوسط سعره في آخر 30 يوم بنسبة {d.hist_drop_pct:g}%")
+    if d.year_drop_pct and d.year_drop_pct >= 5:
+        lines.append(f"📅 أقل من متوسط سعره السنوي بنسبة {d.year_drop_pct:g}%")
     if d.condition:
         lines.append(f"🔧 الحالة: {esc(d.condition)}")
     lines.append(f"⭐ تقييم الـ AI: {v.score}/10")
@@ -1100,7 +1158,7 @@ def run(cfg: Config, debug: bool = False) -> int:
     tg = Telegram(cfg)
     try:
         store.migrate_legacy(cfg.legacy_json, time.time())
-        store.prune(time.time())
+        store.prune(time.time(), price_days=cfg.hist_year_days, product_days=cfg.hist_year_days)
 
         deals, watchlist_items, failed = scrape_all(cfg, debug)
         now = time.time()
@@ -1120,20 +1178,28 @@ def run(cfg: Config, debug: bool = False) -> int:
         if failed:
             log.warning("Some pages failed: %s", failed)
 
-        # 1) record prices for everything, 2) numeric filter, 3) skip what we already reviewed
+        # 1) record prices & compute 30d / 365d history, 2) numeric + seller filter, 3) skip already reviewed
         candidates: list[Deal] = []
         for d in deals:
             prev = store.get(d.key)
-            median, samples = store.price_stats(d.key, now)
-            if d.price and median and samples >= cfg.hist_min_samples:
-                d.hist_median = median
-                d.hist_drop_pct = round((1 - d.price / median) * 100, 1)
+            median_30d, _, samples_30d = store.price_stats(d.key, now, days=30)
+            median_yr, min_yr, samples_yr = store.price_stats(d.key, now, days=cfg.hist_year_days)
+            if d.price and median_30d and samples_30d >= cfg.hist_min_samples:
+                d.hist_median = median_30d
+                d.hist_drop_pct = round((1 - d.price / median_30d) * 100, 1)
+            if d.price and median_yr and samples_yr >= cfg.hist_min_samples:
+                d.year_median = median_yr
+                d.year_min = min_yr
+                d.year_drop_pct = round((1 - d.price / median_yr) * 100, 1)
             store.record_price(d, now)
             if is_candidate(d, cfg) and should_review(prev, d.price, now, cfg):
                 candidates.append(d)
         store.commit()
 
-        candidates.sort(key=lambda x: max(x.discount_pct or 0, x.hist_drop_pct or 0), reverse=True)
+        candidates.sort(
+            key=lambda x: max(x.discount_pct or 0, x.hist_drop_pct or 0, x.year_drop_pct or 0),
+            reverse=True,
+        )
         candidates = candidates[: cfg.max_ai_items]
         log.info("Scraped %d products, %d candidates for review", len(deals), len(candidates))
         if not candidates:
