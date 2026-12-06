@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Amazon.ae Smart Deal Hunter + Tracked Search Pagination + Seller/Coupon Enricher + Watchlist Tracker
-====================================================================================================
+Amazon.ae Smart Deal Hunter + Coupons Calculator + Tracked Search Pagination + Watchlist Tracker
+================================================================================================
 Pipeline:
 1. Scrape custom tracked search URLs with numbered pagination (Arabic & English, sponsored ads skipped).
-2. Scrape expanded Amazon.ae targets (Infinite scroll on Today's Deals + paginated Warehouse/Bestsellers/Movers).
-3. Scrape personal public Amazon.ae Wishlist (WATCHLIST_URL) and alert immediately on any price/stock change.
-4. Track price history in SQLite (instant drop vs. last price, 30d median, 365d median & all-time low).
-5. Enrich top filtered candidates directly from /dp/ASIN for exact #productTitle, Seller, Rating & Coupons.
-6. Gemini scores candidates on a calibrated 1-10 scale using full context.
-7. Two-tier Telegram alerts (strictly no repeats unless price drops further):
+2. Scrape Amazon.ae Coupons section (deals-collection-coupons) with automatic before/after & savings calculation.
+3. Scrape general targets (Infinite scroll on Today's Deals + paginated Warehouse/Bestsellers/Movers).
+4. Scrape personal public Amazon.ae Wishlist (WATCHLIST_URL) and alert immediately on any price/stock change.
+5. Track price history in SQLite (instant drop vs. last price, 30d median, 365d median & all-time low).
+6. Enrich top filtered candidates directly from /dp/ASIN for exact #productTitle, Seller, Rating & Coupons.
+7. Gemini scores candidates on a calibrated 1-10 scale using full net-price & savings context.
+8. Two-tier Telegram alerts (strictly no repeats unless price drops further):
    - Hot Deals (score >= HOT_AI_SCORE): Individual photo alerts immediately.
    - Good Deals (MIN_AI_SCORE <= score < HOT_AI_SCORE): Clean Digest summary.
 
@@ -58,7 +59,7 @@ class Config:
     gemini_model: str = "gemini-3.5-flash-lite"
     amazon_only: bool = False         # require Amazon as seller (checked accurately after enrichment)
     min_discount: float = 10.0        # explicit discount % for general pages
-    tracked_min_discount: float = 8.0 # stricter sensitivity for custom tracked search URLs
+    tracked_min_discount: float = 8.0 # stricter sensitivity for custom tracked search URLs & coupons
     instant_drop_pct: float = 7.0     # drop vs. last recorded price (general pages)
     tracked_drop_pct: float = 5.0     # drop vs. last recorded price (custom tracked search URLs)
     hist_drop_pct: float = 10.0       # drop vs. 30d/365d median needed to become a candidate
@@ -71,10 +72,11 @@ class Config:
     hot_ai_score: int = 7             # threshold for immediate individual photo alerts
     send_digest: bool = True          # group 5-6 deals in one clean digest message
     enrich_details: bool = True       # visit /dp/ASIN for top candidates to get title, seller, rating, coupon
-    max_enrich_items: int = 50        # cap product pages visited per run
+    max_enrich_items: int = 55        # cap product pages visited per run
     custom_max_pages: int = 5         # how many numbered pages to crawl per custom tracked link
     max_per_page: int = 120
     max_deals_items: int = 500        # Today's Deals infinite scroll cap (0 = scroll until the very end)
+    max_coupons_items: int = 300      # Coupons section infinite scroll cap (0 = scroll until the very end)
     max_ai_items: int = 180
     ai_batch_size: int = 40
     max_alerts_per_run: int = 12      # max individual hot photo alerts per run
@@ -132,10 +134,11 @@ class Config:
             hot_ai_score=num("HOT_AI_SCORE", 7, int),
             send_digest=flag("SEND_DIGEST", True),
             enrich_details=flag("ENRICH_DETAILS", True),
-            max_enrich_items=num("MAX_ENRICH_ITEMS", 50, int),
+            max_enrich_items=num("MAX_ENRICH_ITEMS", 55, int),
             custom_max_pages=num("CUSTOM_MAX_PAGES", 5, int),
             max_per_page=num("MAX_PER_PAGE", 120, int),
             max_deals_items=num("MAX_DEALS_ITEMS", 500, int),
+            max_coupons_items=num("MAX_COUPONS_ITEMS", 300, int),
             max_ai_items=num("MAX_AI_ITEMS", 180, int),
             ai_batch_size=num("AI_BATCH_SIZE", 40, int),
             max_alerts_per_run=num("MAX_ALERTS_PER_RUN", 12, int),
@@ -154,12 +157,12 @@ class Config:
 class Target:
     name: str
     url: str
-    kind: str         # tracked_search | deals | warehouse | bestsellers | movers | watchlist
+    kind: str         # tracked_search | coupons | deals | warehouse | bestsellers | movers | watchlist
     max_pages: int = 1
 
 
 def build_targets(cfg: Config) -> list[Target]:
-    """Custom tracked search URLs run FIRST so they get top priority and cleaner metadata."""
+    """Custom tracked searches & Coupons run before general Deals so their section labels are preserved."""
     cp = max(1, cfg.custom_max_pages)
     return [
         # --- Custom Tracked Paginated Searches (User Priority) ---
@@ -186,6 +189,13 @@ def build_targets(cfg: Config) -> list[Target]:
             "https://www.amazon.ae/s?i=grocery&rh=n%3A15160177031%2Cp_n_prime_domestic%3A20642115031%257C20642116031&dc&language=ar&ds=v1%3AHeBeGQh45taU5IqaJvP37xlPYS7R7WXktBXMXXZk%2FaE&rnid=20642114031&ref=sr_nr_p_n_prime_domestic_2",
             "tracked_search",
             max_pages=cp,
+        ),
+        # --- Dedicated Coupons Section (Before General Deals) ---
+        Target(
+            "قسم الكوبونات (Coupons)",
+            "https://www.amazon.ae/deals?language=ar&_encoding=UTF8&ref_=sv_gb_2&bubble-id=deals-collection-coupons",
+            "coupons",
+            max_pages=1,
         ),
         # --- General Amazon.ae Deal & Discovery Targets ---
         Target("عروض اليوم (Deals)", f"{BASE_URL}/gp/goldbox", "deals", max_pages=1),
@@ -217,6 +227,11 @@ class Deal:
     rating: float | None = None
     reviews_count: int | None = None
     coupon: str = ""
+    coupon_savings_aed: float | None = None
+    effective_price: float | None = None
+    price_before: float | None = None
+    savings_aed: float | None = None
+    savings_pct: float | None = None
     last_price: float | None = None
     instant_drop_pct: float | None = None
     hist_median: float | None = None
@@ -249,7 +264,7 @@ class ScrapeError(Exception):
 
 
 # --------------------------------------------------------------------------- #
-# Parsing helpers
+# Parsing & Coupon Savings Helpers
 # --------------------------------------------------------------------------- #
 ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)")
 ASIN_ONLY_RE = re.compile(r"[A-Z0-9]{10}")
@@ -266,6 +281,26 @@ _BADGE_RE = re.compile(
     r"|(?:(?:save|خصم|وفر|توفير)\s*(\d{1,2})\s*%)",
     re.I,
 )
+_COUPON_IN_TEXT_RE = re.compile(
+    r"(?:"
+    r"(?:apply|save|extra|clip)\s+(?:an?\s+)?(?:AED|Dhs?\.?)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|AED|Dhs?)?\s*(?:off\s+)?(?:with\s+)?(?:voucher|coupon)"
+    r"|(?:voucher|coupon)\s*(?:of\s+)?(?:AED|Dhs?\.?)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|AED|Dhs?)?"
+    r"|(?:تطبيق|وفر|توفير|خصم)\s+(?:قسيمة|كوبون)\s*(?:خصم|بقيمة|توفير)?\s*(?:AED|د\.إ\.?|درهم)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|د\.إ\.?|درهم|AED)?"
+    r"|(?:قسيمة|كوبون)\s*(?:خصم|بقيمة|توفير)?\s*(?:AED|د\.إ\.?|درهم)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|د\.إ\.?|درهم|AED)?"
+    r"|(?:وفر|توفير|خصم)\s+\d[\d,]*(?:\.\d+)?\s*(?:%|د\.إ\.?|درهم|AED)?\s+(?:مع|باستخدام)?\s*(?:قسيمة|كوبون)"
+    r")",
+    re.I,
+)
+_COUPON_PCT_RE = re.compile(r"(\d{1,2}(?:\.\d+)?)\s*%")
+_COUPON_AED_RE = re.compile(
+    r"(?:AED|Dhs?\.?|د\.إ\.?|درهم)\s*(?P<a>\d[\d,]*(?:\.\d+)?)"
+    r"|(?P<b>\d[\d,]*(?:\.\d+)?)\s*(?:AED|Dhs?\b|د\.إ\.?|درهم)",
+    re.I,
+)
+_MULTI_BUY_RE = re.compile(
+    r"\b(?:on\s+[2-9]|buy\s+[2-9]|when\s+you\s+buy\s+[2-9]|subscribe)\b|عند\s+شراء\s+[2-9٢-٩]|اشتراك",
+    re.I,
+)
 _NOISE_TITLE_RE = re.compile(
     r"^\s*(?:"
     r"deal\s*price|list\s*price|typical\s*price|was\s*:|rrp\s*:|price\s*:|"
@@ -275,14 +310,14 @@ _NOISE_TITLE_RE = re.compile(
     r"ends\s+in|deal\s+of\s+the\s+day|lightning\s+deal|limited[\s-]+time\s+deal|top\s+deal|big\s+deal|"
     r"sponsored|best\s*seller|amazon['’]s\s*choice|overall\s*pick|"
     r"سعر\s+العرض|سعر\s+القائمة|عرض\s+محدود|عرض\s+لفترة|خصم\s+\d|وفر\s+\d|توفير\s+\d|ينتهي\s+خلال|"
-    r"مُموَّل|ممول|إعلان|الأكثر\s+مبيعاً|اختيار\s+أمازون|"
+    r"تطبيق\s+قسيمة|قسيمة\s+خصم|كوبون\s+خصم|مُموَّل|ممول|إعلان|الأكثر\s+مبيعاً|اختيار\s+أمازون|"
     r"(?:AED|Dhs?\.?|درهم|د\.إ\.?)\s*\d|"
     r"[-−–]?\d[\d,\.]*\s*(?:%|AED|Dhs?|درهم)?"
     r")\b",
     re.I,
 )
 _ONLY_PRICE_LINE_RE = re.compile(
-    r"^(?:[\W_]|AED|Dhs?|درهم|د\.إ|\d|deal|price|was|list|typical|save|off|%|خصم|سعر|وفر)+$",
+    r"^(?:[\W_]|AED|Dhs?|درهم|د\.إ|\d|deal|price|was|list|typical|save|off|%|خصم|سعر|وفر|قسيمة|كوبون)+$",
     re.I,
 )
 _COND_RE = re.compile(
@@ -319,8 +354,8 @@ def is_noise_title(s: str | None) -> bool:
         return True
     if _ONLY_PRICE_LINE_RE.match(t):
         return True
-    if "deal price" in low or "cyber monday" in low or "white friday" in low or "black friday" in low:
-        if len(t) < 40:
+    if any(k in low for k in ("deal price", "cyber monday", "white friday", "black friday", "with voucher", "with coupon")):
+        if len(t) < 45:
             return True
     return False
 
@@ -421,8 +456,76 @@ def canonical_url(href: str, asin: str) -> str:
 
 def clean_coupon(raw: str) -> str:
     c = clean_text(raw)
-    c = re.sub(r"\b(Terms|Shop items|الشروط|تسوق المنتجات)\b.*$", "", c, flags=re.I).strip()
-    return c[:90]
+    c = re.sub(r"\b(Terms|Shop items|الشروط|تسوق المنتجات|تفاصيل)\b.*$", "", c, flags=re.I).strip()
+    return c[:100]
+
+
+def extract_coupon_from_text(text: str) -> str:
+    cleaned = clean_text(text).translate(_AR_DIGITS)
+    m = _COUPON_IN_TEXT_RE.search(cleaned)
+    return clean_coupon(m.group(0)) if m else ""
+
+
+def parse_coupon_savings(coupon_text: str, base_price: float | None) -> float | None:
+    """Compute single-unit AED savings from a voucher/coupon string (percentage or fixed AED)."""
+    if not coupon_text or not base_price or base_price <= 0:
+        return None
+    norm = clean_text(coupon_text).translate(_AR_DIGITS)
+    if _MULTI_BUY_RE.search(norm):
+        return None  # Don't subtract multi-buy or subscription promo from single unit price
+
+    # 1. Percentage voucher (e.g. "20%", "وفر 15% قسيمة")
+    pm = _COUPON_PCT_RE.search(norm)
+    if pm:
+        try:
+            pct = float(pm.group(1))
+            if 1.0 <= pct <= 85.0:
+                return round(base_price * (pct / 100.0), 2)
+        except ValueError:
+            pass
+
+    # 2. Fixed AED voucher (e.g. "AED 50", "50 د.إ", "وفر 30 درهم")
+    am = _COUPON_AED_RE.search(norm)
+    if am:
+        amt = parse_price(am.group("a") or am.group("b"))
+        if amt and 0 < amt < base_price * 0.90:
+            return round(amt, 2)
+
+    return None
+
+
+def recompute_savings(d: Deal) -> None:
+    """Calculate consistent before/after prices, AED savings, and % savings (including coupons)."""
+    d.coupon_savings_aed = None
+    d.effective_price = d.price
+    d.price_before = None
+    d.savings_aed = None
+    d.savings_pct = d.discount_pct
+
+    if d.price is None:
+        return
+
+    c_save = parse_coupon_savings(d.coupon, d.price)
+    if c_save and c_save > 0 and d.price - c_save > 0:
+        d.coupon_savings_aed = c_save
+        d.effective_price = round(d.price - c_save, 2)
+
+    final_p = d.effective_price if d.effective_price is not None else d.price
+
+    # Reference "before" price: prefer strikethrough old_price, else listed price (when coupon applies), else last_price
+    if d.old_price and d.old_price > final_p:
+        before = d.old_price
+    elif d.coupon_savings_aed and d.price > final_p:
+        before = d.price
+    elif d.last_price and d.last_price > final_p:
+        before = d.last_price
+    else:
+        before = None
+
+    if before and before > final_p:
+        d.price_before = round(before, 2)
+        d.savings_aed = round(before - final_p, 2)
+        d.savings_pct = round((d.savings_aed / before) * 100, 1)
 
 
 def pick_best_title(raw: dict) -> str:
@@ -481,10 +584,12 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
     if discount is not None and not (1 <= discount <= 95):
         discount = None
 
+    coupon = clean_coupon(raw.get("coupon") or "") or extract_coupon_from_text(raw_text)
     cond = _COND_RE.search(text)
     image = raw.get("image") or ""
     seller_name, sold_by_amz = detect_seller_from_card(raw_text, target.kind)
-    return Deal(
+
+    d = Deal(
         key=deal_key(url),
         source=target.name,
         kind=target.kind,
@@ -499,8 +604,10 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
         sold_by_amazon=sold_by_amz,
         rating=parse_rating(raw.get("rating")),
         reviews_count=parse_int(raw.get("reviews")),
-        coupon=clean_coupon(raw.get("coupon") or ""),
+        coupon=coupon,
     )
+    recompute_savings(d)
+    return d
 
 
 def parse_watch_card(raw: dict) -> WatchItem | None:
@@ -721,17 +828,25 @@ class Store:
 # Candidate selection & ranking
 # --------------------------------------------------------------------------- #
 def is_candidate(d: Deal, cfg: Config) -> bool:
-    """Numeric pre-filter: stricter sensitivity for custom tracked searches."""
+    """Numeric pre-filter: stricter sensitivity for custom tracked searches & coupons."""
     if d.price is None:
         return False
     if cfg.amazon_only and d.kind != "warehouse" and d.sold_by_amazon is False:
         return False
     if d.kind == "warehouse":
         return True
+    if d.kind == "coupons":
+        if d.coupon or d.old_price is not None or d.is_all_time_low:
+            return True
+        if (d.savings_pct or d.discount_pct or 0) >= cfg.tracked_min_discount:
+            return True
+        if (d.instant_drop_pct or 0) >= cfg.tracked_drop_pct:
+            return True
+        return True  # Items on the dedicated coupons page deserve enrichment/review
     if d.kind == "tracked_search":
         if d.coupon or d.is_all_time_low:
             return True
-        if (d.discount_pct or 0) >= cfg.tracked_min_discount:
+        if (d.savings_pct or d.discount_pct or 0) >= cfg.tracked_min_discount:
             return True
         if (d.instant_drop_pct or 0) >= cfg.tracked_drop_pct:
             return True
@@ -740,11 +855,11 @@ def is_candidate(d: Deal, cfg: Config) -> bool:
         if (d.year_drop_pct or 0) >= cfg.tracked_min_discount:
             return True
         return False
-    if d.kind == "deals" and ((d.discount_pct or 0) >= 8 or d.old_price is not None):
+    if d.kind == "deals" and ((d.savings_pct or d.discount_pct or 0) >= 8 or d.old_price is not None):
         return True
     if d.coupon:
         return True
-    if (d.discount_pct or 0) >= cfg.min_discount:
+    if (d.savings_pct or d.discount_pct or 0) >= cfg.min_discount:
         return True
     if (d.instant_drop_pct or 0) >= cfg.instant_drop_pct:
         return True
@@ -762,16 +877,18 @@ def should_review(prev, d: Deal, now: float, cfg: Config) -> bool:
     if prev is None or prev["last_review_ts"] is None:
         return True
 
+    curr_price = d.effective_price if d.effective_price is not None else d.price
+
     # Already alerted before -> strictly skip unless price dropped >= redrop_pct below last alerted price
     if prev["last_alert_ts"] is not None:
         alert_price = prev["last_alert_price"]
-        if d.price and alert_price and d.price <= alert_price * (1 - cfg.redrop_pct / 100):
+        if curr_price and alert_price and curr_price <= alert_price * (1 - cfg.redrop_pct / 100):
             return True
         return False
 
     # Previously rejected (never alerted) -> re-check if price dropped or TTL passed
     last_price = prev["last_review_price"]
-    if d.price and last_price and d.price <= last_price * (1 - cfg.redrop_pct / 100):
+    if curr_price and last_price and curr_price <= last_price * (1 - cfg.redrop_pct / 100):
         return True
     if (now - prev["last_review_ts"]) / 86400 >= cfg.review_ttl_days:
         return True
@@ -780,15 +897,18 @@ def should_review(prev, d: Deal, now: float, cfg: Config) -> bool:
 
 
 def candidate_priority(d: Deal) -> float:
-    """Prioritize custom tracked links, real measured drops, and all-time lows."""
+    """Prioritize custom tracked links, coupons, real measured drops, and all-time lows."""
     score = max(
         (d.instant_drop_pct or 0) * 1.6,
         (d.hist_drop_pct or 0) * 1.5,
         (d.year_drop_pct or 0) * 1.4,
+        (d.savings_pct or 0) * 1.15,
         (d.discount_pct or 0) * 1.0,
     )
     if d.kind == "tracked_search":
         score += 15
+    if d.kind == "coupons":
+        score += 14
     if d.is_all_time_low:
         score += 18
     if d.coupon:
@@ -835,7 +955,9 @@ els => els.map(e => {
   const fallbackTitleEl = e.querySelector('[class*="title"], [class*="Title"]');
   const ratingEl = e.querySelector('.a-icon-star-small .a-icon-alt, .a-icon-star .a-icon-alt');
   const reviewsEl = e.querySelector('a[href*="#customerReviews"] span, span.s-underline-text');
-  const couponEl = e.querySelector('.s-coupon-unclipped, .s-coupon-highlight-color');
+  const couponEl = e.querySelector(
+    '.s-coupon-unclipped, .s-coupon-highlight-color, [data-testid*="coupon"], [class*="coupon"], [class*="Coupon"], [class*="voucher"], [class*="Voucher"]'
+  );
   const isSponsored = Boolean(
     e.classList.contains('AdHolder') ||
     e.querySelector('.puis-sponsored-label-text, [data-component-type="sp-sponsored-result"]')
@@ -851,7 +973,7 @@ els => els.map(e => {
     old_price: oldEl ? oldEl.textContent : '',
     rating: ratingEl ? ratingEl.textContent : '',
     reviews: reviewsEl ? reviewsEl.textContent : '',
-    coupon: couponEl ? couponEl.innerText : '',
+    coupon: couponEl ? (couponEl.innerText || couponEl.textContent || '') : '',
     is_sponsored: isSponsored,
     text: (e.innerText || '').slice(0, 1000),
     image: img ? (img.currentSrc || img.src || '') : ''
@@ -929,18 +1051,24 @@ JS_EXTRACT_PRODUCT_DETAILS = r"""
     : txt('span[data-hook="rating-out-of-text"]');
   const reviewsText = txt('#acrCustomerReviewText');
 
-  const couponSelectors = [
+  const directCouponSelectors = [
     'label[id^="couponText"]',
-    '.promoPriceBlockMessage',
-    'span.couponLabelText',
     '#couponBadgeRegularVpc',
+    'span.couponLabelText',
+    '[id*="couponBadge"]',
   ];
   let coupon = '';
-  for (const sel of couponSelectors) {
+  for (const sel of directCouponSelectors) {
     const c = txt(sel);
     if (c && c.length >= 3) {
       coupon = c.slice(0, 120);
       break;
+    }
+  }
+  if (!coupon) {
+    const promo = txt('.promoPriceBlockMessage') || txt('#promoPriceBlockMessage_feature_div');
+    if (promo && /voucher|coupon|قسيمة|كوبون/i.test(promo)) {
+      coupon = promo.slice(0, 120);
     }
   }
 
@@ -988,7 +1116,7 @@ def collect_cards(
     fast_paginated: bool = False,
     skip_sponsored: bool = False,
 ) -> list[dict]:
-    """Collect cards during scrolling; fast mode for static /s? pages, deep mode for infinite Deals."""
+    """Collect cards during scrolling; fast mode for static /s? pages, deep mode for infinite Deals/Coupons."""
     collected: dict[str, dict] = {}
     if is_infinite:
         max_rounds, scroll_step, max_stale = 120, 850, 6
@@ -1011,8 +1139,10 @@ def collect_cards(
             if prev is None:
                 collected[k] = row
                 new_count += 1
-            elif (not prev.get("price") and row.get("price")) or (
-                not prev.get("title_full") and row.get("title_full")
+            elif (
+                (not prev.get("price") and row.get("price"))
+                or (not prev.get("title_full") and row.get("title_full"))
+                or (not prev.get("coupon") and row.get("coupon"))
             ):
                 collected[k] = row
 
@@ -1107,7 +1237,6 @@ def find_next_page_url(page, next_page_num: int) -> str | None:
               const toAscii = s => (s || '').replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).trim();
               const targetStr = String(targetNum);
 
-              // 1. Direct numbered page button inside Amazon search pagination strip
               const numLinks = document.querySelectorAll('.s-pagination-strip a.s-pagination-item, ul.a-pagination li a');
               for (const a of numLinks) {
                 if (a.classList.contains('s-pagination-disabled')) continue;
@@ -1119,7 +1248,6 @@ def find_next_page_url(page, next_page_num: int) -> str | None:
                 }
               }
 
-              // 2. Fallback: Next / التالي button
               const next = document.querySelector(
                 'a.s-pagination-next:not(.s-pagination-disabled), ul.a-pagination li.a-last a'
               );
@@ -1135,7 +1263,7 @@ def find_next_page_url(page, next_page_num: int) -> str | None:
 def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] | None:
     all_rows: dict[str, dict] = {}
     current_url = target.url
-    is_deals = target.kind == "deals"
+    is_infinite = target.kind in ("deals", "coupons")
     is_search_page = target.kind in ("tracked_search", "warehouse")
 
     for page_num in range(1, target.max_pages + 1):
@@ -1152,11 +1280,16 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] |
                     page.wait_for_selector(CARD_SELECTOR, timeout=20_000)
                 except PWTimeout:
                     raise ScrapeError("no product cards appeared")
-                want = cfg.max_deals_items if is_deals else cfg.max_per_page
+                if target.kind == "deals":
+                    want = cfg.max_deals_items
+                elif target.kind == "coupons":
+                    want = cfg.max_coupons_items
+                else:
+                    want = cfg.max_per_page
                 rows = collect_cards(
                     page,
                     want=want,
-                    is_infinite=is_deals,
+                    is_infinite=is_infinite,
                     fast_paginated=is_search_page,
                     skip_sponsored=is_search_page,
                 )
@@ -1177,7 +1310,6 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] |
             return list(all_rows.values()) if all_rows else None
 
         if page_num < target.max_pages:
-            # Scroll to bottom so pagination strip is rendered before extracting next page link
             try:
                 page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
                 page.wait_for_timeout(400)
@@ -1289,6 +1421,7 @@ def enrich_candidates(context, candidates: list[Deal], cfg: Config) -> None:
                     d.old_price = p_old
                     d.discount_pct = round((1 - d.price / p_old) * 100, 1)
 
+                recompute_savings(d)
                 enriched_count += 1
                 time.sleep(random.uniform(0.6, 1.2))
             except Exception as e:
@@ -1299,28 +1432,29 @@ def enrich_candidates(context, candidates: list[Deal], cfg: Config) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Gemini review (Balanced & Smart Scoring)
+# Gemini review (Balanced & Smart Scoring with Coupon Net-Price Awareness)
 # --------------------------------------------------------------------------- #
 def build_system_prompt(cfg: Config) -> str:
     return f"""You are a practical, smart shopping advisor for Amazon.ae (UAE, prices in AED).
 Your goal is to help the user spot BOTH amazing steals AND solid real discounts so they can decide what to buy.
 
 Each JSON item may include:
-  id, section, title, price_aed, was_price_aed, discount_pct,
-  seller_name, shipped_by, sold_by_amazon, rating, reviews_count, coupon,
+  id, section, title, price_aed, price_before_aed, price_after_coupon_aed,
+  savings_aed, savings_pct, discount_pct, coupon,
+  seller_name, shipped_by, sold_by_amazon, rating, reviews_count,
   last_price_aed, instant_drop_pct (real price drop vs. previous scrape in our DB),
   vs_30d_median_pct, vs_365d_median_pct, year_min_aed, is_all_time_low, condition.
 
 Score EVERY worthwhile deal from 1 to 10 using this calibrated scale:
 - 9-10: Rare steal, pricing error, huge verified drop, or all-time low on a great product.
-- 7-8: Strong, genuine deal worth an immediate alert (good brand/rating + real discount or coupon).
+- 7-8: Strong, genuine deal worth an immediate alert (good brand/rating + real discount or strong coupon savings).
 - 5-6: Decent real discount or verified price drop worth showing in the user's digest so they can decide.
 - 1-4: Fake inflated "was" price, very poor rating (< 3.5 with many reviews), suspiciously overpriced third-party item, or junk filler. (Omit items scoring below {cfg.min_ai_score}).
 
 Guidelines:
-1. Items from sections starting with "متابعة خاصة" are the user's personally selected categories (laptops, selected electronics brands, Prime items, groceries) — evaluate their real discounts and price drops carefully and give them fair visibility (5-9 when genuinely discounted).
+1. Items from "قسم الكوبونات (Coupons)" and "متابعة خاصة" are user priorities — evaluate using price_after_coupon_aed, savings_aed, and savings_pct; give fair visibility (5-9) when the net price after coupon is genuinely attractive.
 2. Trust our own DB signals strongly: positive instant_drop_pct, vs_30d_median_pct, vs_365d_median_pct, or is_all_time_low=true prove a REAL price drop — do NOT dismiss them easily.
-3. Coupons add real extra savings on top of price_aed; factor them into the score and mention them in the reason.
+3. Coupons add real extra savings at checkout; factor them into the score and highlight the savings in the Arabic reason.
 4. Prefer Amazon.ae / Amazon US / Amazon UK / Amazon Warehouse or well-rated products (rating >= 4.0). If a third-party seller has a good rating & real drop, score fairly (5-7) instead of auto-rejecting.
 5. Useful accessories (cables, chargers, SSDs, power banks, peripherals) from reputable brands (Anker, Ugreen, Samsung, Sony, Logitech, Apple, Baseus, etc.) ARE welcome when genuinely discounted.
 6. For Warehouse/Used/Renewed items, mention the condition in Arabic in the reason.
@@ -1336,14 +1470,17 @@ def to_ai_item(d: Deal) -> dict:
         "section": d.source,
         "title": d.title[:140],
         "price_aed": d.price,
-        "was_price_aed": d.old_price,
+        "price_before_aed": d.price_before,
+        "price_after_coupon_aed": d.effective_price if d.coupon_savings_aed else None,
+        "savings_aed": d.savings_aed,
+        "savings_pct": d.savings_pct,
         "discount_pct": d.discount_pct,
+        "coupon": d.coupon or None,
         "seller_name": d.seller_name or None,
         "shipped_by": d.shipped_by or None,
         "sold_by_amazon": d.sold_by_amazon,
         "rating": d.rating,
         "reviews_count": d.reviews_count,
-        "coupon": d.coupon or None,
         "last_price_aed": d.last_price,
         "instant_drop_pct": d.instant_drop_pct,
         "vs_30d_median_pct": d.hist_drop_pct,
@@ -1409,7 +1546,7 @@ def review_with_ai(cfg: Config, deals: list[Deal], client=None) -> tuple[dict[in
 
 
 # --------------------------------------------------------------------------- #
-# Telegram (Individual Hot Alerts + Clean Digest)
+# Telegram (Individual Hot Alerts + Clean Digest with Before/After & Savings)
 # --------------------------------------------------------------------------- #
 def with_affiliate(url: str, tag: str) -> str:
     return f"{url}?tag={tag}" if tag else url
@@ -1431,29 +1568,42 @@ def seller_line(d: Deal) -> str:
 
 def format_message(d: Deal, v: Verdict, cfg: Config) -> str:
     esc = html.escape
-    badge = "🔥 لقطة نارية" if v.score >= 8 else ("🎯 عرض مميز" if v.score >= cfg.hot_ai_score else "✅ تخفيض جيد")
-    price_line = f"<b>AED {d.price:,.2f}</b>"
-    if d.old_price:
-        price_line += f" (كان {d.old_price:,.2f})"
-    elif d.last_price and d.instant_drop_pct and d.instant_drop_pct > 0:
-        price_line += f" (آخر سعر {d.last_price:,.2f})"
+    if d.kind == "coupons":
+        header = "🎟️🔥 <b>قسم الكوبونات — لقطة قوية</b>" if v.score >= 8 else "🎟️🎯 <b>قسم الكوبونات</b>"
+    else:
+        badge = "🔥 لقطة نارية" if v.score >= 8 else ("🎯 عرض مميز" if v.score >= cfg.hot_ai_score else "✅ تخفيض جيد")
+        header = f"{badge} — <b>{esc(d.source)}</b>"
 
+    final_p = d.effective_price if d.effective_price is not None else d.price
     lines = [
-        f"{badge} — <b>{esc(d.source)}</b>",
+        header,
         "",
         f"📦 <b>{esc(d.title)}</b>",
-        f"💰 {price_line}",
     ]
+
+    if d.price_before and final_p and d.price_before > final_p:
+        after_label = "السعر بعد الكوبون" if d.coupon_savings_aed else "السعر بعد"
+        lines.append(f"💵 السعر قبل: <s>AED {d.price_before:,.2f}</s>")
+        lines.append(f"💰 {after_label}: <b>AED {final_p:,.2f}</b>")
+        if d.savings_aed and d.savings_pct:
+            lines.append(f"💸 التوفير: <b>{d.savings_pct:g}%</b> (بقيمة <b>AED {d.savings_aed:,.2f}</b>)")
+    else:
+        lines.append(f"💰 السعر الحالي: <b>AED {final_p:,.2f}</b>")
+        if d.discount_pct:
+            lines.append(f"🏷️ خصم ظاهر: {d.discount_pct:g}%")
+
+    if d.coupon:
+        coupon_note = f"🎟️ الكوبون: {esc(d.coupon)}"
+        if d.coupon_savings_aed:
+            coupon_note += f" (تفعيل القسيمة يوفّر AED {d.coupon_savings_aed:,.2f})"
+        lines.append(coupon_note)
+
     s_line = seller_line(d)
     if s_line:
         lines.append(s_line)
     if d.rating:
         rev = f" ({d.reviews_count:,} تقييم)" if d.reviews_count else ""
         lines.append(f"⭐ التقييم: {d.rating:.1f}/5{rev}")
-    if d.discount_pct:
-        lines.append(f"🏷️ خصم ظاهر: {d.discount_pct:g}%")
-    if d.coupon:
-        lines.append(f"🎟️ كوبون إضافي: {esc(d.coupon)}")
     if d.instant_drop_pct and d.instant_drop_pct >= 5:
         lines.append(f"⚡ نزل عن آخر رصد بنسبة {d.instant_drop_pct:g}%")
     if d.hist_drop_pct and d.hist_drop_pct >= 5:
@@ -1467,7 +1617,8 @@ def format_message(d: Deal, v: Verdict, cfg: Config) -> str:
 
     lines.append(f"🤖 ({v.score}/10): {esc(v.reason)}")
     link = with_affiliate(d.url, cfg.affiliate_tag)
-    lines += ["", f'🛒 <a href="{esc(link, quote=True)}">اضغط هنا للشراء</a>']
+    cta = "اضغط هنا لتفعيل الكوبون والشراء" if (d.kind == "coupons" or d.coupon) else "اضغط هنا للشراء"
+    lines += ["", f'🛒 <a href="{esc(link, quote=True)}">{cta}</a>']
     return "\n".join(lines)
 
 
@@ -1483,13 +1634,24 @@ def format_digest_chunks(
 
     for idx, (d, v) in enumerate(items, 1):
         link = with_affiliate(d.url, cfg.affiliate_tag)
+        final_p = d.effective_price if d.effective_price is not None else d.price
+
+        section_badge = "🎟️ <b>[قسم الكوبونات]</b> " if d.kind == "coupons" else ""
+
+        if d.price_before and final_p and d.price_before > final_p:
+            price_line = f"💵 قبل: <s>AED {d.price_before:,.2f}</s> ← 💰 بعد: <b>AED {final_p:,.2f}</b>"
+            if d.savings_aed and d.savings_pct:
+                price_line += f" | 💸 توفير <b>{d.savings_pct:g}%</b> (<b>AED {d.savings_aed:,.2f}</b>)"
+        else:
+            price_line = f"💰 <b>AED {final_p:,.2f}</b>"
+            if d.discount_pct:
+                price_line += f" | خصم {d.discount_pct:g}%"
+
         tags = []
-        if d.discount_pct:
-            tags.append(f"خصم {d.discount_pct:g}%")
+        if d.coupon:
+            tags.append(f"🎟️ {esc(d.coupon[:40])}")
         if d.instant_drop_pct and d.instant_drop_pct >= 5:
             tags.append(f"هبوط {d.instant_drop_pct:g}%")
-        if d.coupon:
-            tags.append(f"🎟️ {esc(d.coupon[:35])}")
         if d.is_all_time_low:
             tags.append("🏆 أقل سعر")
 
@@ -1500,15 +1662,12 @@ def format_digest_chunks(
             meta_parts.append(f"⭐ {d.rating:.1f}")
         meta_parts.append(f"AI: {v.score}/10")
 
-        price_str = f"<b>AED {d.price:,.2f}</b>"
-        if d.old_price:
-            price_str += f" (كان {d.old_price:,.2f})"
-
         entry = (
-            f"\n{idx}. <b><a href=\"{esc(link, quote=True)}\">{esc(d.title[:110])}</a></b>\n"
-            f"   💰 {price_str}" + (f" | {' • '.join(tags)}" if tags else "") + "\n"
-            f"   {' | '.join(meta_parts)}\n"
-            f"   💬 {esc(v.reason)}\n"
+            f"\n{idx}. {section_badge}<b><a href=\"{esc(link, quote=True)}\">{esc(d.title[:110])}</a></b>\n"
+            f"   {price_line}\n"
+            + (f"   {' • '.join(tags)}\n" if tags else "")
+            + f"   {' | '.join(meta_parts)}\n"
+            + f"   💬 {esc(v.reason)}\n"
         )
         if len(current) + len(entry) > max_len and current_deals:
             chunks.append((current.strip(), current_deals))
@@ -1759,11 +1918,12 @@ def run(cfg: Config, debug: bool = False) -> int:
                     if rows is None:
                         failed.append(target.name)
                         continue
-                    limit = (
-                        cfg.max_deals_items
-                        if target.kind == "deals"
-                        else cfg.max_per_page * target.max_pages
-                    )
+                    if target.kind == "deals":
+                        limit = cfg.max_deals_items
+                    elif target.kind == "coupons":
+                        limit = cfg.max_coupons_items
+                    else:
+                        limit = cfg.max_per_page * target.max_pages
                     added = 0
                     for raw in rows:
                         if limit > 0 and added >= limit:
@@ -1805,6 +1965,7 @@ def run(cfg: Config, debug: bool = False) -> int:
                     if d.price and min_yr and samples_yr >= 2 and d.price < min_yr * 0.995:
                         d.is_all_time_low = True
 
+                    recompute_savings(d)
                     store.record_price(d, now)
                     if d.price is None:
                         skip_no_price += 1
@@ -1877,7 +2038,8 @@ def run(cfg: Config, debug: bool = False) -> int:
             if tg.send_deal(d, v):
                 sent_hot += 1
                 if not cfg.dry_run:
-                    store.mark_alerted(d.key, d.price, now)
+                    alerted_price = d.effective_price if d.effective_price is not None else d.price
+                    store.mark_alerted(d.key, alerted_price, now)
                     store.commit()
             time.sleep(1.1)
 
@@ -1890,7 +2052,8 @@ def run(cfg: Config, debug: bool = False) -> int:
                     sent_digest += len(chunk_deals)
                     if not cfg.dry_run:
                         for d in chunk_deals:
-                            store.mark_alerted(d.key, d.price, now)
+                            alerted_price = d.effective_price if d.effective_price is not None else d.price
+                            store.mark_alerted(d.key, alerted_price, now)
                         store.commit()
                 time.sleep(1.0)
 
@@ -1898,7 +2061,8 @@ def run(cfg: Config, debug: bool = False) -> int:
             approved_keys = {d.key for d, _ in approved}
             for d in candidates:
                 if d.id in reviewed_ids and d.key not in approved_keys:
-                    store.mark_reviewed(d.key, d.price, now)
+                    rev_price = d.effective_price if d.effective_price is not None else d.price
+                    store.mark_reviewed(d.key, rev_price, now)
             store.commit()
 
         log.info(
