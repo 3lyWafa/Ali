@@ -64,7 +64,7 @@ class Config:
     hist_min_samples: int = 5        # minimum price samples before the history signal is trusted
     redrop_pct: float = 10.0         # re-review an item if price fell this much since last review
     review_ttl_days: int = 5         # re-review rejected items after this many days
-    min_ai_score: int = 5            # minimum Gemini score (1-10) to alert
+    min_ai_score: int = 7            # minimum Gemini score (1-10) to alert
     max_per_page: int = 50
     max_ai_items: int = 120          # cap on items sent to Gemini per run
     ai_batch_size: int = 40
@@ -105,7 +105,7 @@ class Config:
             hist_min_samples=num("HIST_MIN_SAMPLES", 5, int),
             redrop_pct=num("REDROP_PCT", 10.0),
             review_ttl_days=num("REVIEW_TTL_DAYS", 5, int),
-            min_ai_score=num("MIN_AI_SCORE", 5, int),
+            min_ai_score=num("MIN_AI_SCORE", 7, int),
             max_per_page=num("MAX_PER_PAGE", 50, int),
             max_ai_items=num("MAX_AI_ITEMS", 120, int),
             ai_batch_size=num("AI_BATCH_SIZE", 40, int),
@@ -522,6 +522,7 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] |
             resp = page.goto(target.url, timeout=45_000, wait_until="domcontentloaded")
             if resp is not None and resp.status >= 400:
                 raise ScrapeError(f"HTTP {resp.status}")
+            log.info("%s title: %s", target.name, page.title())
             if is_blocked(page):
                 raise ScrapeError(f"blocked / captcha (title={page.title()!r})")
             try:
