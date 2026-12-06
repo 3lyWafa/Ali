@@ -64,7 +64,7 @@ class Config:
     hist_min_samples: int = 5        # minimum price samples before the history signal is trusted
     redrop_pct: float = 10.0         # re-review an item if price fell this much since last review
     review_ttl_days: int = 5         # re-review rejected items after this many days
-    min_ai_score: int = 7            # minimum Gemini score (1-10) to alert
+    min_ai_score: int = 5            # minimum Gemini score (1-10) to alert
     max_per_page: int = 50
     max_ai_items: int = 120          # cap on items sent to Gemini per run
     ai_batch_size: int = 40
