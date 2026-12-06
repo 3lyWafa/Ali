@@ -36,6 +36,7 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add sent_deals.json || true
-          git diff --quiet && git diff --staged --quiet || git commit -m "Update sent deals"
+          git add deals.db || true
+          git diff --staged --quiet || git commit -m "Update deals db"
+          git pull --rebase origin main
           git push
