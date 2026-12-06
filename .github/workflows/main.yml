@@ -2,7 +2,7 @@ name: Amazon AE Deals Hunter
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '*/59 * * * *'
   workflow_dispatch:
 
 permissions:
