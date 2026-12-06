@@ -35,24 +35,40 @@ def scrape_all_pages(max_per_page=25):
     seen_urls = set()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"]
+        )
         context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            locale="en-AE"
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            viewport={"width": 1366, "height": 768},
+            locale="en-AE",
+            timezone_id="Asia/Dubai"
         )
         page = context.new_page()
+        page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
         for target in TARGET_PAGES:
             print(f"جاري فحص: {target['source']}...")
             try:
                 page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
-                page.wait_for_timeout(4000)
+                page.wait_for_timeout(5000)
+
+                page_title = page.title()
+                print(f"   عنوان الصفحة: {page_title}")
+
+                # الضغط على زر Continue shopping إذا ظهر
+                continue_btn = page.locator("button:has-text('Continue shopping'), a:has-text('Continue shopping')")
+                if continue_btn.count() > 0:
+                    continue_btn.first.click()
+                    page.wait_for_timeout(4000)
 
                 for _ in range(2):
                     page.mouse.wheel(0, 1500)
                     page.wait_for_timeout(1500)
 
-                cards = page.locator('[data-testid="product-card"], [data-component-type="s-search-result"]').all()
+                # البحث عن بطاقات المنتجات بأكثر من صيغة
+                cards = page.locator('[data-testid="product-card"], [data-component-type="s-search-result"], div[class*="ProductCard"]').all()
                 print(f"   تم العثور على {len(cards)} منتج.")
 
                 for card in cards[:max_per_page]:
