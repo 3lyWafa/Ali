@@ -37,13 +37,14 @@ jobs:
           WATCHLIST_URL: ${{ secrets.WATCHLIST_URL }}
         run: python amazon_deals_hunter.py
 
-      - name: Save sent deals history
+      - name: Save updated deals.db
+        if: always()
         run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git add deals.db || true
-          if ! git diff --staged --quiet; then
-            git commit -m "Update deals db"
-            git pull --rebase origin main
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -f deals.db ] && [ -n "$(git status --porcelain deals.db)" ]; then
+            git add -f deals.db
+            git commit -m "Update deals.db [skip ci]"
+            git pull --rebase origin main || git rebase --abort
             git push
           fi
