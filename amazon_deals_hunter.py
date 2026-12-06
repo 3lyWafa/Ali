@@ -14,8 +14,8 @@ MIN_DISCOUNT = 30
 HISTORY_FILE = "sent_deals.json"
 
 TARGET_PAGES = [
-    {"source": "عروض اليوم (Deals)", "url": "https://www.amazon.ae/deals"},
-    {"source": "أمازون ويرهاوس (Warehouse)", "url": "https://www.amazon.ae/s?i=warehouse-deals"}
+    {"source": "عروض اليوم (Deals)", "url": "https://www.amazon.ae/gp/goldbox"},
+    {"source": "أمازون ويرهاوس (Warehouse)", "url": "https://www.amazon.ae/s?i=warehouse-deals&s=review-rank"}
 ]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -48,30 +48,33 @@ def scrape_all_pages(max_per_page=25):
         page = context.new_page()
         page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
+        # فتح الصفحة الرئيسية أولاً للحصول على كوكيز طبيعية
+        try:
+            page.goto("https://www.amazon.ae", timeout=30000, wait_until="domcontentloaded")
+            page.wait_for_timeout(3000)
+        except Exception:
+            pass
+
         for target in TARGET_PAGES:
             print(f"جاري فحص: {target['source']}...")
             try:
                 page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
                 page.wait_for_timeout(5000)
 
-                page_title = page.title()
-                print(f"   عنوان الصفحة: {page_title}")
-
-                # الضغط على زر Continue shopping إذا ظهر
-                continue_btn = page.locator("button:has-text('Continue shopping'), a:has-text('Continue shopping')")
-                if continue_btn.count() > 0:
-                    continue_btn.first.click()
-                    page.wait_for_timeout(4000)
+                print(f"   عنوان الصفحة: {page.title()}")
 
                 for _ in range(2):
                     page.mouse.wheel(0, 1500)
                     page.wait_for_timeout(1500)
 
-                # البحث عن بطاقات المنتجات بأكثر من صيغة
-                cards = page.locator('[data-testid="product-card"], [data-component-type="s-search-result"], div[class*="ProductCard"]').all()
+                # البحث عن المنتجات باستخدام بطاقات العروض أو data-asin
+                cards = page.locator('[data-testid="product-card"], div[data-asin]:not([data-asin=""])').all()
                 print(f"   تم العثور على {len(cards)} منتج.")
 
-                for card in cards[:max_per_page]:
+                count = 0
+                for card in cards:
+                    if count >= max_per_page:
+                        break
                     try:
                         link_el = card.locator('a[href*="/dp/"], a[href*="/deal/"]').first
                         href = link_el.get_attribute("href") if link_el.count() > 0 else None
@@ -83,15 +86,16 @@ def scrape_all_pages(max_per_page=25):
 
                         if clean_url in seen_urls:
                             continue
-                        seen_urls.add(clean_url)
 
                         raw_text = card.inner_text().strip()
-                        if raw_text:
+                        if raw_text and len(raw_text) > 15:
+                            seen_urls.add(clean_url)
                             deals.append({
                                 "source": target["source"],
                                 "url": clean_url,
-                                "details": raw_text.replace("\n", " | ")
+                                "details": raw_text.replace("\n", " | ")[:300]
                             })
+                            count += 1
                     except Exception:
                         continue
             except Exception as e:
