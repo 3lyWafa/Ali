@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Amazon.ae Smart Deal Hunter + Seller/Coupon Enricher + Watchlist Tracker
-========================================================================
+Amazon.ae Smart Deal Hunter + Infinite Deals Scroll + Seller/Coupon Enricher + Watchlist Tracker
+================================================================================================
 Pipeline:
-1. Scrape expanded Amazon.ae targets (Deals, Warehouse, Bestsellers, Movers & Shakers) with pagination.
+1. Scrape expanded Amazon.ae targets (Infinite scroll on Today's Deals + paginated Warehouse/Bestsellers/Movers).
 2. Scrape personal public Amazon.ae Wishlist (WATCHLIST_URL) and alert immediately on any price/stock change.
 3. Track price history in SQLite (instant drop vs. last price, 30d median, 365d median & all-time low).
 4. Enrich top filtered candidates directly from /dp/ASIN to get:
@@ -74,6 +74,7 @@ class Config:
     enrich_details: bool = True       # visit /dp/ASIN for top candidates to get seller, rating, coupon
     max_enrich_items: int = 35        # cap product pages visited per run (speed + anti-block)
     max_per_page: int = 120
+    max_deals_items: int = 500        # Today's Deals infinite scroll cap (0 = scroll until the very end)
     max_ai_items: int = 150
     ai_batch_size: int = 40
     max_alerts_per_run: int = 12      # max individual hot photo alerts per run
@@ -132,6 +133,7 @@ class Config:
             enrich_details=flag("ENRICH_DETAILS", True),
             max_enrich_items=num("MAX_ENRICH_ITEMS", 35, int),
             max_per_page=num("MAX_PER_PAGE", 120, int),
+            max_deals_items=num("MAX_DEALS_ITEMS", 500, int),
             max_ai_items=num("MAX_AI_ITEMS", 150, int),
             ai_batch_size=num("AI_BATCH_SIZE", 40, int),
             max_alerts_per_run=num("MAX_ALERTS_PER_RUN", 12, int),
@@ -871,10 +873,14 @@ def is_blocked(page) -> bool:
         return False
 
 
-def collect_cards(page, want: int, max_rounds: int = 24) -> list[dict]:
-    """Collect cards during scrolling; clicks 'View more deals' when present on goldbox."""
+def collect_cards(page, want: int, is_infinite: bool = False) -> list[dict]:
+    """Collect cards during scrolling; for Deals (infinite scroll), keeps going until the end."""
     collected: dict[str, dict] = {}
+    max_rounds = 120 if is_infinite else 24
+    scroll_step = 850 if is_infinite else 1400
+    max_stale = 6 if is_infinite else 4
     stale = 0
+
     for round_idx in range(max_rounds):
         batch = page.locator(CARD_SELECTOR).evaluate_all(JS_EXTRACT)
         new_count = 0
@@ -888,25 +894,37 @@ def collect_cards(page, want: int, max_rounds: int = 24) -> list[dict]:
                 new_count += 1
             elif not prev.get("price") and row.get("price"):
                 collected[k] = row
-        if len(collected) >= want + 15:
+
+        if want > 0 and len(collected) >= want + 15:
             break
-        stale = stale + 1 if new_count == 0 else 0
-        if stale == 2:
-            try:
-                more_btn = page.locator(
-                    'button:has-text("View more deals"), button:has-text("عرض المزيد")'
-                ).first
-                if more_btn.count() > 0 and more_btn.is_visible():
-                    more_btn.click(timeout=3000)
-                    page.wait_for_timeout(1500)
-                    stale = 0
-                    continue
-            except Exception:
-                pass
-        if round_idx > 0 and stale >= 4:
+
+        if new_count == 0:
+            stale += 1
+            if is_infinite:
+                try:
+                    more_btn = page.locator(
+                        'button:has-text("View more deals"), '
+                        'button:has-text("عرض المزيد"), '
+                        'a:has-text("View more deals")'
+                    ).first
+                    if more_btn.count() > 0 and more_btn.is_visible():
+                        more_btn.scroll_into_view_if_needed(timeout=2000)
+                        more_btn.click(timeout=3000)
+                        page.wait_for_timeout(1800)
+                        stale = 0
+                        continue
+                except Exception:
+                    pass
+        else:
+            stale = 0
+
+        if round_idx > 0 and stale >= max_stale:
             break
-        page.mouse.wheel(0, 1400)
-        page.wait_for_timeout(random.randint(900, 1300))
+
+        page.mouse.wheel(0, scroll_step)
+        wait_ms = random.randint(1300, 1700) if stale > 0 else random.randint(750, 1100)
+        page.wait_for_timeout(wait_ms)
+
     return list(collected.values())
 
 
@@ -975,6 +993,7 @@ def find_next_page_url(page) -> str | None:
 def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] | None:
     all_rows: dict[str, dict] = {}
     current_url = target.url
+    is_deals = target.kind == "deals"
 
     for page_num in range(1, target.max_pages + 1):
         loaded = False
@@ -990,7 +1009,8 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] |
                     page.wait_for_selector(CARD_SELECTOR, timeout=20_000)
                 except PWTimeout:
                     raise ScrapeError("no product cards appeared")
-                rows = collect_cards(page, cfg.max_per_page)
+                want = cfg.max_deals_items if is_deals else cfg.max_per_page
+                rows = collect_cards(page, want=want, is_infinite=is_deals)
                 for row in rows:
                     k = (row.get("asin") or "").strip() or (row.get("href") or "").split("?")[0]
                     if k and k not in all_rows:
@@ -1571,9 +1591,14 @@ def run(cfg: Config, debug: bool = False) -> int:
                     if rows is None:
                         failed.append(target.name)
                         continue
+                    limit = (
+                        cfg.max_deals_items
+                        if target.kind == "deals"
+                        else cfg.max_per_page * target.max_pages
+                    )
                     added = 0
                     for raw in rows:
-                        if added >= cfg.max_per_page * target.max_pages:
+                        if limit > 0 and added >= limit:
                             break
                         d = parse_card(raw, target)
                         if d is None or d.key in seen:
