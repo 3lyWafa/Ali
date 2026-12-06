@@ -7,13 +7,14 @@ Pipeline:
 2. Scrape personal public Amazon.ae Wishlist (WATCHLIST_URL) and alert immediately on any price/stock change.
 3. Track price history in SQLite (instant drop vs. last price, 30d median, 365d median & all-time low).
 4. Enrich top filtered candidates directly from /dp/ASIN to get:
+   - Exact Product Title (#productTitle)
    - Real Seller Name & Shipped-By info
    - Star Rating & Review Count
    - Hidden Vouchers / Coupons
 5. Gemini scores candidates on a calibrated 1-10 scale using full context.
-6. Two-tier Telegram alerts:
+6. Two-tier Telegram alerts (strictly no repeats unless price drops further):
    - Hot Deals (score >= HOT_AI_SCORE): Individual photo alerts immediately.
-   - Good Deals (MIN_AI_SCORE <= score < HOT_AI_SCORE): Clean Digest summary (or individual if SEND_DIGEST=0).
+   - Good Deals (MIN_AI_SCORE <= score < HOT_AI_SCORE): Clean Digest summary.
 
 Usage:
     python amazon_deals_hunter.py
@@ -65,14 +66,13 @@ class Config:
     direct_drop_pct: float = 12.0     # safety net: real DB drop % always included even if AI skips it
     hist_min_samples: int = 3         # minimum samples before 30d/365d median is trusted
     hist_year_days: int = 365
-    redrop_pct: float = 5.0           # re-review if price fell this much since last review
-    review_ttl_days: int = 2          # re-review rejected items after this many days
-    alert_cooldown_days: int = 7      # allow re-alerting a previously alerted item after N days
+    redrop_pct: float = 5.0           # alerted deals ONLY repeat if price drops >= this % below last alerted price
+    review_ttl_days: int = 2          # re-review rejected (never alerted) items after this many days
     min_ai_score: int = 5             # minimum score to show (5-6 go to Digest, 7+ go as Hot Alerts)
     hot_ai_score: int = 7             # threshold for immediate individual photo alerts
     send_digest: bool = True          # group 5-6 deals in one clean digest message
-    enrich_details: bool = True       # visit /dp/ASIN for top candidates to get seller, rating, coupon
-    max_enrich_items: int = 35        # cap product pages visited per run (speed + anti-block)
+    enrich_details: bool = True       # visit /dp/ASIN for top candidates to get title, seller, rating, coupon
+    max_enrich_items: int = 45        # cap product pages visited per run
     max_per_page: int = 120
     max_deals_items: int = 500        # Today's Deals infinite scroll cap (0 = scroll until the very end)
     max_ai_items: int = 150
@@ -126,12 +126,11 @@ class Config:
             hist_year_days=num("HIST_YEAR_DAYS", 365, int),
             redrop_pct=num("REDROP_PCT", 5.0),
             review_ttl_days=num("REVIEW_TTL_DAYS", 2, int),
-            alert_cooldown_days=num("ALERT_COOLDOWN_DAYS", 7, int),
             min_ai_score=num("MIN_AI_SCORE", 5, int),
             hot_ai_score=num("HOT_AI_SCORE", 7, int),
             send_digest=flag("SEND_DIGEST", True),
             enrich_details=flag("ENRICH_DETAILS", True),
-            max_enrich_items=num("MAX_ENRICH_ITEMS", 35, int),
+            max_enrich_items=num("MAX_ENRICH_ITEMS", 45, int),
             max_per_page=num("MAX_PER_PAGE", 120, int),
             max_deals_items=num("MAX_DEALS_ITEMS", 500, int),
             max_ai_items=num("MAX_AI_ITEMS", 150, int),
@@ -234,7 +233,21 @@ _BADGE_RE = re.compile(
     re.I,
 )
 _NOISE_TITLE_RE = re.compile(
-    r"^\s*(?:\d{1,2}\s*%\s*off|ends\s+in|deal\s+of\s+the\s+day|lightning\s+deal|limited\s+time\s+deal)\b",
+    r"^\s*(?:"
+    r"deal\s*price|list\s*price|typical\s*price|was\s*:|rrp\s*:|price\s*:|"
+    r"cyber\s*monday|black\s*friday|white\s*friday|prime\s*(?:day|big\s*deal|exclusive)|"
+    r"ramadan\s*sale|eid\s*sale|11\.11|12\.12|"
+    r"\d{1,2}\s*%\s*off|up\s+to\s+\d{1,2}\s*%|save\s+\d|"
+    r"ends\s+in|deal\s+of\s+the\s+day|lightning\s+deal|limited[\s-]+time\s+deal|top\s+deal|big\s+deal|"
+    r"sponsored|best\s*seller|amazon['’]s\s*choice|overall\s*pick|"
+    r"سعر\s+العرض|عرض\s+محدود|عرض\s+لفترة|خصم\s+\d|وفر\s+\d|ينتهي\s+خلال|"
+    r"(?:AED|Dhs?\.?|درهم|د\.إ\.?)\s*\d|"
+    r"[-−–]?\d[\d,\.]*\s*(?:%|AED|Dhs?|درهم)?"
+    r")\b",
+    re.I,
+)
+_ONLY_PRICE_LINE_RE = re.compile(
+    r"^(?:[\W_]|AED|Dhs?|درهم|د\.إ|\d|deal|price|was|list|typical|save|off|%|خصم|سعر)+$",
     re.I,
 )
 _COND_RE = re.compile(
@@ -258,6 +271,23 @@ _OTHER_SELLER_CARD_RE = re.compile(
 def clean_text(s: str | None) -> str:
     s = _CTRL_RE.sub(" ", s or "")
     return re.sub(r"\s+", " ", s).strip()
+
+
+def is_noise_title(s: str | None) -> bool:
+    t = clean_text(s)
+    if len(t) < 6:
+        return True
+    low = t.lower()
+    if low in ("amazon", "amazon.ae", "deal", "deals", "sponsored", "product image"):
+        return True
+    if _NOISE_TITLE_RE.match(t):
+        return True
+    if _ONLY_PRICE_LINE_RE.match(t):
+        return True
+    if "deal price" in low or "cyber monday" in low or "white friday" in low or "black friday" in low:
+        if len(t) < 40:
+            return True
+    return False
 
 
 def is_amazon_seller_name(name: str) -> bool:
@@ -326,12 +356,7 @@ def prices_in_text(text: str) -> list[float]:
 def first_meaningful_line(text: str | None) -> str:
     for line in (text or "").splitlines():
         line = clean_text(line)
-        if (
-            len(line) >= 12
-            and not re.match(r"^(AED|Dhs?|درهم|[-−–]?\d)", line, re.I)
-            and not _NOISE_TITLE_RE.match(line)
-            and "sponsored" not in line.lower()
-        ):
+        if len(line) >= 12 and not is_noise_title(line) and "sponsored" not in line.lower():
             return line
     return ""
 
@@ -361,6 +386,23 @@ def clean_coupon(raw: str) -> str:
     return c[:90]
 
 
+def pick_best_title(raw: dict) -> str:
+    """Choose the cleanest actual product title, strictly skipping Deal Price / event badges."""
+    raw_text = raw.get("text") or ""
+    candidates = [
+        raw.get("title_full"),
+        raw.get("link_title"),
+        raw.get("img_alt"),
+        raw.get("title"),
+        first_meaningful_line(raw_text),
+    ]
+    for cand in candidates:
+        c = clean_text(cand)
+        if not is_noise_title(c):
+            return c[:160]
+    return ""
+
+
 def parse_card(raw: dict, target: Target) -> Deal | None:
     href = raw.get("href") or ""
     asin = (raw.get("asin") or "").strip().upper()
@@ -371,16 +413,12 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
     if not url:
         return None
 
+    title = pick_best_title(raw)
+    if not title:
+        return None
+
     raw_text = raw.get("text") or ""
     text = clean_text(raw_text)
-    cand_title = clean_text(raw.get("title"))
-    if target.kind == "deals" and (len(cand_title) < 8 or _NOISE_TITLE_RE.match(cand_title)):
-        title = first_meaningful_line(raw_text) or clean_text(raw.get("img_alt")) or cand_title
-    else:
-        title = cand_title if len(cand_title) >= 5 else first_meaningful_line(raw_text)
-    if len(title) < 5:
-        return None
-    title = title[:160]
 
     price = parse_price(raw.get("price"))
     old_price = parse_price(raw.get("old_price"))
@@ -667,29 +705,23 @@ def is_candidate(d: Deal, cfg: Config) -> bool:
 
 
 def should_review(prev, d: Deal, now: float, cfg: Config) -> bool:
-    """Smart re-review logic: catches bounce-and-drop deals without spamming."""
+    """Strict anti-duplicate rule: NEVER repeat an alerted deal unless price drops below last alerted price."""
     if prev is None or prev["last_review_ts"] is None:
         return True
 
+    # Already alerted before -> strictly skip unless price dropped >= redrop_pct below last alerted price
+    if prev["last_alert_ts"] is not None:
+        alert_price = prev["last_alert_price"]
+        if d.price and alert_price and d.price <= alert_price * (1 - cfg.redrop_pct / 100):
+            return True
+        return False
+
+    # Previously rejected (never alerted) -> re-check if price dropped or TTL passed
     last_price = prev["last_review_price"]
     if d.price and last_price and d.price <= last_price * (1 - cfg.redrop_pct / 100):
-        return True  # dropped further since last review
-
-    # Price bounced up and dropped again (>= instant_drop_pct) after at least 24h from last alert
-    last_alert_ts = prev["last_alert_ts"] or 0
-    if (d.instant_drop_pct or 0) >= cfg.instant_drop_pct and (now - last_alert_ts) >= 86400:
         return True
-
-    # Rejected items get another look after review_ttl_days
-    if prev["last_alert_ts"] is None and (now - prev["last_review_ts"]) / 86400 >= cfg.review_ttl_days:
+    if (now - prev["last_review_ts"]) / 86400 >= cfg.review_ttl_days:
         return True
-
-    # Previously alerted items can re-alert after alert_cooldown_days if still a great price
-    if prev["last_alert_ts"] is not None:
-        days_since_alert = (now - prev["last_alert_ts"]) / 86400
-        if days_since_alert >= cfg.alert_cooldown_days:
-            if prev["last_alert_price"] is None or (d.price and d.price <= prev["last_alert_price"] * 1.02):
-                return True
 
     return False
 
@@ -714,7 +746,7 @@ def candidate_priority(d: Deal) -> float:
 
 
 # --------------------------------------------------------------------------- #
-# Scraping + Product Detail Enrichment (Seller, Rating, Coupons)
+# Scraping + Product Detail Enrichment (Title, Seller, Rating, Coupons)
 # --------------------------------------------------------------------------- #
 CARD_SELECTOR = (
     '[data-testid="product-card"], '
@@ -729,19 +761,28 @@ WATCHLIST_SELECTOR = 'li[data-itemid], div[data-itemid], .g-item-sortable'
 
 JS_EXTRACT = r"""
 els => els.map(e => {
-  const a = e.querySelector('a[data-testid="product-card-link"], a[href*="/dp/"], a[href*="/deal/"], a[href*="/gp/product/"]');
+  const a = e.querySelector('a[data-testid="product-card-link"], a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/deal/"]');
   const priceEl = e.querySelector('.a-price:not(.a-text-price) .a-offscreen');
   const oldEl = e.querySelector('.a-price.a-text-price .a-offscreen, .a-text-price .a-offscreen');
   const img = e.querySelector('img');
-  const titleEl = e.querySelector('h2, [class*="title"], [class*="Title"], .p13n-sc-truncate-desktop-type2');
+  const fullTitleEl =
+    e.querySelector('[data-testid="product-card-link"] .a-truncate-full') ||
+    e.querySelector('.a-truncate-full') ||
+    e.querySelector('p[id*="title"], span[id*="title"]') ||
+    e.querySelector('h2 a span, h2') ||
+    e.querySelector('.p13n-sc-truncate-desktop-type2, ._cDEzb_p13n-sc-css-line-clamp-3_g3dy1') ||
+    e.querySelector('[class*="ProductCard"][class*="title"], [class*="DealTitle"]');
+  const fallbackTitleEl = e.querySelector('[class*="title"], [class*="Title"]');
   const ratingEl = e.querySelector('.a-icon-star-small .a-icon-alt, .a-icon-star .a-icon-alt');
   const reviewsEl = e.querySelector('a[href*="#customerReviews"] span, span.s-underline-text');
   const couponEl = e.querySelector('.s-coupon-unclipped, .s-coupon-highlight-color');
   return {
     asin: e.getAttribute('data-asin') || '',
     href: a ? a.getAttribute('href') : null,
-    title: titleEl ? titleEl.innerText : (img ? (img.alt || '') : ''),
-    img_alt: img ? (img.alt || '') : '',
+    title_full: fullTitleEl ? (fullTitleEl.textContent || fullTitleEl.innerText || '') : '',
+    link_title: a ? (a.getAttribute('title') || a.getAttribute('aria-label') || '') : '',
+    title: fallbackTitleEl ? (fallbackTitleEl.innerText || fallbackTitleEl.textContent || '') : '',
+    img_alt: img ? (img.getAttribute('alt') || '') : '',
     price: priceEl ? priceEl.textContent : '',
     old_price: oldEl ? oldEl.textContent : '',
     rating: ratingEl ? ratingEl.textContent : '',
@@ -781,6 +822,8 @@ JS_EXTRACT_PRODUCT_DETAILS = r"""
     const el = document.querySelector(sel);
     return el ? (el.innerText || el.textContent || '').trim() : '';
   };
+
+  const title = txt('#productTitle');
 
   let seller =
     txt('[offer-display-feature-name="desktop-merchant-info"] .offer-display-feature-text-message') ||
@@ -845,7 +888,7 @@ JS_EXTRACT_PRODUCT_DETAILS = r"""
     txt('#corePriceDisplay_desktop_feature_div .basisPrice .a-offscreen') ||
     txt('#corePrice_feature_div .a-price.a-text-price .a-offscreen');
 
-  return { seller, shippedBy, ratingText, reviewsText, coupon, price, oldPrice };
+  return { title, seller, shippedBy, ratingText, reviewsText, coupon, price, oldPrice };
 }
 """
 
@@ -892,7 +935,9 @@ def collect_cards(page, want: int, is_infinite: bool = False) -> list[dict]:
             if prev is None:
                 collected[k] = row
                 new_count += 1
-            elif not prev.get("price") and row.get("price"):
+            elif (not prev.get("price") and row.get("price")) or (
+                not prev.get("title_full") and row.get("title_full")
+            ):
                 collected[k] = row
 
         if want > 0 and len(collected) >= want + 15:
@@ -1077,11 +1122,11 @@ def fetch_watchlist(page, url: str, cfg: Config, debug: bool) -> list[WatchItem]
 
 
 def enrich_candidates(context, candidates: list[Deal], cfg: Config) -> None:
-    """Visit /dp/ASIN for top candidates to fetch real Seller Name, Shipping, Rating & Coupons."""
+    """Visit /dp/ASIN for top candidates to fetch exact Title, Seller Name, Shipping, Rating & Coupons."""
     to_enrich = candidates[: cfg.max_enrich_items]
     if not to_enrich:
         return
-    log.info("Enriching %d top candidates for seller name, ratings & coupons...", len(to_enrich))
+    log.info("Enriching %d top candidates for exact title, seller, ratings & coupons...", len(to_enrich))
     page = context.new_page()
     page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
     page.route(
@@ -1101,6 +1146,11 @@ def enrich_candidates(context, candidates: list[Deal], cfg: Config) -> None:
                     log.warning("Hit block/captcha during product enrichment; stopping enrichment gracefully.")
                     break
                 info = page.evaluate(JS_EXTRACT_PRODUCT_DETAILS)
+
+                real_title = clean_text(info.get("title"))
+                if real_title and not is_noise_title(real_title):
+                    d.title = real_title[:160]
+
                 seller = clean_text(info.get("seller"))
                 shipped = clean_text(info.get("shippedBy"))
                 if seller:
@@ -1309,11 +1359,15 @@ def format_message(d: Deal, v: Verdict, cfg: Config) -> str:
     return "\n".join(lines)
 
 
-def format_digest_chunks(items: list[tuple[Deal, Verdict]], cfg: Config, max_len: int = 3700) -> list[str]:
+def format_digest_chunks(
+    items: list[tuple[Deal, Verdict]], cfg: Config, max_len: int = 3700
+) -> list[tuple[str, list[Deal]]]:
+    """Returns list of (message_html, deals_in_this_chunk) so each chunk can be marked alerted independently."""
     esc = html.escape
-    chunks: list[str] = []
+    chunks: list[tuple[str, list[Deal]]] = []
     header = f"📋 <b>ملخص التخفيضات والعروض الجيدة ({len(items)} عرض)</b>\n"
     current = header
+    current_deals: list[Deal] = []
 
     for idx, (d, v) in enumerate(items, 1):
         link = with_affiliate(d.url, cfg.affiliate_tag)
@@ -1339,19 +1393,21 @@ def format_digest_chunks(items: list[tuple[Deal, Verdict]], cfg: Config, max_len
             price_str += f" (كان {d.old_price:,.2f})"
 
         entry = (
-            f"\n{idx}. <a href=\"{esc(link, quote=True)}\">{esc(d.title[:95])}</a>\n"
+            f"\n{idx}. <b><a href=\"{esc(link, quote=True)}\">{esc(d.title[:110])}</a></b>\n"
             f"   💰 {price_str}" + (f" | {' • '.join(tags)}" if tags else "") + "\n"
             f"   {' | '.join(meta_parts)}\n"
             f"   💬 {esc(v.reason)}\n"
         )
-        if len(current) + len(entry) > max_len and current != header:
-            chunks.append(current.strip())
+        if len(current) + len(entry) > max_len and current_deals:
+            chunks.append((current.strip(), current_deals))
             current = "📋 <b>تابع ملخص العروض:</b>\n" + entry
+            current_deals = [d]
         else:
             current += entry
+            current_deals.append(d)
 
-    if current.strip():
-        chunks.append(current.strip())
+    if current_deals:
+        chunks.append((current.strip(), current_deals))
     return chunks
 
 
@@ -1556,7 +1612,6 @@ def run(cfg: Config, debug: bool = False) -> int:
         store.migrate_legacy(cfg.legacy_json, time.time())
         store.prune(time.time(), price_days=cfg.hist_year_days, product_days=cfg.hist_year_days)
 
-        # Single browser session for scraping + candidate enrichment (reuses warm cookies)
         with sync_playwright() as pw:
             browser = pw.chromium.launch(
                 headless=cfg.headless, args=["--disable-blink-features=AutomationControlled"]
@@ -1614,7 +1669,6 @@ def run(cfg: Config, debug: bool = False) -> int:
 
                 now = time.time()
 
-                # Compute history & instant drop BEFORE enrichment so we only enrich real candidates
                 skip_no_price = skip_filter = skip_db_lock = 0
                 for d in deals:
                     prev = store.get(d.key)
@@ -1665,8 +1719,7 @@ def run(cfg: Config, debug: bool = False) -> int:
                             if d.kind == "warehouse" or d.sold_by_amazon is True
                         ]
                     for d in candidates:
-                        if d.seller_name:
-                            store.record_price(d, now)
+                        store.record_price(d, now)
                     store.commit()
             finally:
                 browser.close()
@@ -1712,28 +1765,28 @@ def run(cfg: Config, debug: bool = False) -> int:
                 sent_hot += 1
                 if not cfg.dry_run:
                     store.mark_alerted(d.key, d.price, now)
+                    store.commit()
             time.sleep(1.1)
 
         sent_digest = 0
         digest_batch = good_deals[: cfg.max_digest_items]
         if digest_batch:
             chunks = format_digest_chunks(digest_batch, cfg)
-            all_ok = True
-            for chunk in chunks:
-                if not tg.send_text(chunk, disable_preview=True):
-                    all_ok = False
+            for chunk_text, chunk_deals in chunks:
+                if tg.send_text(chunk_text, disable_preview=True):
+                    sent_digest += len(chunk_deals)
+                    if not cfg.dry_run:
+                        for d in chunk_deals:
+                            store.mark_alerted(d.key, d.price, now)
+                        store.commit()
                 time.sleep(1.0)
-            if all_ok:
-                sent_digest = len(digest_batch)
-                if not cfg.dry_run:
-                    for d, _ in digest_batch:
-                        store.mark_alerted(d.key, d.price, now)
 
         if not cfg.dry_run:
             approved_keys = {d.key for d, _ in approved}
             for d in candidates:
                 if d.id in reviewed_ids and d.key not in approved_keys:
                     store.mark_reviewed(d.key, d.price, now)
+            store.commit()
 
         log.info(
             "Done: %d hot alerts, %d digest deals, %d watchlist alerts sent",
