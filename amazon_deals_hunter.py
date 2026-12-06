@@ -105,7 +105,7 @@ class Config:
             hist_min_samples=num("HIST_MIN_SAMPLES", 5, int),
             redrop_pct=num("REDROP_PCT", 10.0),
             review_ttl_days=num("REVIEW_TTL_DAYS", 5, int),
-            min_ai_score=num("MIN_AI_SCORE", 7, int),
+            min_ai_score=num("MIN_AI_SCORE", 5, int),
             max_per_page=num("MAX_PER_PAGE", 50, int),
             max_ai_items=num("MAX_AI_ITEMS", 120, int),
             ai_batch_size=num("AI_BATCH_SIZE", 40, int),
