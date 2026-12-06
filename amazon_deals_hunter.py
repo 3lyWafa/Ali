@@ -4,7 +4,7 @@ Amazon.ae Smart Deal Hunter + Coupons Calculator + Tracked Search Pagination + W
 ================================================================================================
 Pipeline:
 1. Scrape custom tracked search URLs with numbered pagination (Arabic & English, sponsored ads skipped).
-2. Scrape Amazon.ae Coupons section (deals-collection-coupons) with automatic before/after & savings calculation.
+2. Scrape Amazon.ae Coupons section (deals-collection-coupons) with accurate before/after & savings calculation.
 3. Scrape general targets (Infinite scroll on Today's Deals + paginated Warehouse/Bestsellers/Movers).
 4. Scrape personal public Amazon.ae Wishlist (WATCHLIST_URL) and alert immediately on any price/stock change.
 5. Track price history in SQLite (instant drop vs. last price, 30d median, 365d median & all-time low).
@@ -283,7 +283,9 @@ _BADGE_RE = re.compile(
 )
 _COUPON_IN_TEXT_RE = re.compile(
     r"(?:"
-    r"(?:apply|save|extra|clip)\s+(?:an?\s+)?(?:AED|Dhs?\.?)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|AED|Dhs?)?\s*(?:off\s+)?(?:with\s+)?(?:voucher|coupon)"
+    r"(?:you\s+pay|price\s+after\s+(?:voucher|coupon))\s*:?\s*(?:AED|Dhs?\.?)\s*\d[\d,]*(?:\.\d+)?"
+    r"|(?:أنت\s+تدفع|تدفع\s+فقط|السعر\s+بعد\s+(?:القسيمة|الكوبون))\s*:?\s*(?:AED|د\.إ\.?|درهم)?\s*\d[\d,]*(?:\.\d+)?\s*(?:AED|د\.إ\.?|درهم)?"
+    r"|(?:apply|save|extra|clip)\s+(?:an?\s+)?(?:AED|Dhs?\.?)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|AED|Dhs?)?\s*(?:off\s+)?(?:with\s+)?(?:voucher|coupon)"
     r"|(?:voucher|coupon)\s*(?:of\s+)?(?:AED|Dhs?\.?)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|AED|Dhs?)?"
     r"|(?:تطبيق|وفر|توفير|خصم)\s+(?:قسيمة|كوبون)\s*(?:خصم|بقيمة|توفير)?\s*(?:AED|د\.إ\.?|درهم)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|د\.إ\.?|درهم|AED)?"
     r"|(?:قسيمة|كوبون)\s*(?:خصم|بقيمة|توفير)?\s*(?:AED|د\.إ\.?|درهم)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|د\.إ\.?|درهم|AED)?"
@@ -291,10 +293,20 @@ _COUPON_IN_TEXT_RE = re.compile(
     r")",
     re.I,
 )
+# Matches final net price phrases like "أنت تدفع 177.38 درهم" or "You pay AED 177.38"
+_COUPON_PAY_RE = re.compile(
+    r"(?:you\s+pay|pay\s+only|price\s+after\s+(?:voucher|coupon)|final\s+price|"
+    r"أنت\s+تدفع|تدفع\s+فقط|ادفع\s+فقط|ادفع|السعر\s+بعد\s+(?:القسيمة|الكوبون|الخصم)|بعد\s+(?:القسيمة|الكوبون))"
+    r"[^0-9]{0,18}(?:AED|Dhs?\.?|د\.إ\.?|درهم)?\s*(\d[\d,]*(?:\.\d+)?)",
+    re.I,
+)
 _COUPON_PCT_RE = re.compile(r"(\d{1,2}(?:\.\d+)?)\s*%")
-_COUPON_AED_RE = re.compile(
-    r"(?:AED|Dhs?\.?|د\.إ\.?|درهم)\s*(?P<a>\d[\d,]*(?:\.\d+)?)"
-    r"|(?P<b>\d[\d,]*(?:\.\d+)?)\s*(?:AED|Dhs?\b|د\.إ\.?|درهم)",
+# Matches explicit fixed-AED discount phrases ONLY (never matches "You pay X")
+_COUPON_SAVE_AED_RE = re.compile(
+    r"(?:save|off|discount|extra|apply|clip|voucher|coupon|وفر|توفير|خصم|تطبيق|قسيمة|كوبون)"
+    r"[^0-9]{0,25}(?:(?:AED|Dhs?\.?|د\.إ\.?|درهم)\s*(?P<a>\d[\d,]*(?:\.\d+)?)"
+    r"|(?P<b>\d[\d,]*(?:\.\d+)?)\s*(?:AED|Dhs?\b|د\.إ\.?|درهم))"
+    r"|(?P<c>\d[\d,]*(?:\.\d+)?)\s*(?:AED|Dhs?\b|د\.إ\.?|درهم)\s*(?:off|discount|voucher|coupon|خصم|توفير)",
     re.I,
 )
 _MULTI_BUY_RE = re.compile(
@@ -308,9 +320,9 @@ _NOISE_TITLE_RE = re.compile(
     r"ramadan\s*sale|eid\s*sale|11\.11|12\.12|"
     r"\d{1,2}\s*%\s*off|up\s+to\s+\d{1,2}\s*%|save\s+\d|"
     r"ends\s+in|deal\s+of\s+the\s+day|lightning\s+deal|limited[\s-]+time\s+deal|top\s+deal|big\s+deal|"
-    r"sponsored|best\s*seller|amazon['’]s\s*choice|overall\s*pick|"
+    r"sponsored|best\s*seller|amazon['’]s\s*choice|overall\s*pick|you\s+pay|"
     r"سعر\s+العرض|سعر\s+القائمة|عرض\s+محدود|عرض\s+لفترة|خصم\s+\d|وفر\s+\d|توفير\s+\d|ينتهي\s+خلال|"
-    r"تطبيق\s+قسيمة|قسيمة\s+خصم|كوبون\s+خصم|مُموَّل|ممول|إعلان|الأكثر\s+مبيعاً|اختيار\s+أمازون|"
+    r"أنت\s+تدفع|تطبيق\s+قسيمة|قسيمة\s+خصم|كوبون\s+خصم|مُموَّل|ممول|إعلان|الأكثر\s+مبيعاً|اختيار\s+أمازون|"
     r"(?:AED|Dhs?\.?|درهم|د\.إ\.?)\s*\d|"
     r"[-−–]?\d[\d,\.]*\s*(?:%|AED|Dhs?|درهم)?"
     r")\b",
@@ -467,28 +479,41 @@ def extract_coupon_from_text(text: str) -> str:
 
 
 def parse_coupon_savings(coupon_text: str, base_price: float | None) -> float | None:
-    """Compute single-unit AED savings from a voucher/coupon string (percentage or fixed AED)."""
+    """Compute single-unit AED savings from a voucher/coupon string.
+    Handles:
+      1) Net price strings ('أنت تدفع 169.99 درهم', 'You pay AED 169.99') -> savings = base_price - pay_price
+      2) Percentage vouchers ('وفر 20%', 'Apply 15% voucher') -> savings = base_price * pct / 100
+      3) Explicit fixed-AED vouchers ('وفر 30 درهم', 'Save AED 25') -> savings = amt
+    """
     if not coupon_text or not base_price or base_price <= 0:
         return None
     norm = clean_text(coupon_text).translate(_AR_DIGITS)
     if _MULTI_BUY_RE.search(norm):
-        return None  # Don't subtract multi-buy or subscription promo from single unit price
+        return None
 
-    # 1. Percentage voucher (e.g. "20%", "وفر 15% قسيمة")
+    # 1. Final "You pay X" / "أنت تدفع X" format — MUST be checked FIRST
+    pay_m = _COUPON_PAY_RE.search(norm)
+    if pay_m:
+        pay_price = parse_price(pay_m.group(1))
+        if pay_price and 0 < pay_price < base_price:
+            return round(base_price - pay_price, 2)
+        return None  # Never treat a "You pay" price as a discount amount
+
+    # 2. Percentage voucher (e.g. "20%", "وفر 15% قسيمة")
     pm = _COUPON_PCT_RE.search(norm)
     if pm:
         try:
             pct = float(pm.group(1))
-            if 1.0 <= pct <= 85.0:
+            if 1.0 <= pct <= 80.0:
                 return round(base_price * (pct / 100.0), 2)
         except ValueError:
             pass
 
-    # 2. Fixed AED voucher (e.g. "AED 50", "50 د.إ", "وفر 30 درهم")
-    am = _COUPON_AED_RE.search(norm)
+    # 3. Explicit fixed-AED discount voucher (e.g. "Save AED 20", "وفر 30 درهم")
+    am = _COUPON_SAVE_AED_RE.search(norm)
     if am:
-        amt = parse_price(am.group("a") or am.group("b"))
-        if amt and 0 < amt < base_price * 0.90:
+        amt = parse_price(am.group("a") or am.group("b") or am.group("c"))
+        if amt and 0 < amt <= base_price * 0.80:
             return round(amt, 2)
 
     return None
@@ -512,7 +537,6 @@ def recompute_savings(d: Deal) -> None:
 
     final_p = d.effective_price if d.effective_price is not None else d.price
 
-    # Reference "before" price: prefer strikethrough old_price, else listed price (when coupon applies), else last_price
     if d.old_price and d.old_price > final_p:
         before = d.old_price
     elif d.coupon_savings_aed and d.price > final_p:
@@ -842,7 +866,7 @@ def is_candidate(d: Deal, cfg: Config) -> bool:
             return True
         if (d.instant_drop_pct or 0) >= cfg.tracked_drop_pct:
             return True
-        return True  # Items on the dedicated coupons page deserve enrichment/review
+        return True
     if d.kind == "tracked_search":
         if d.coupon or d.is_all_time_low:
             return True
@@ -879,14 +903,12 @@ def should_review(prev, d: Deal, now: float, cfg: Config) -> bool:
 
     curr_price = d.effective_price if d.effective_price is not None else d.price
 
-    # Already alerted before -> strictly skip unless price dropped >= redrop_pct below last alerted price
     if prev["last_alert_ts"] is not None:
         alert_price = prev["last_alert_price"]
         if curr_price and alert_price and curr_price <= alert_price * (1 - cfg.redrop_pct / 100):
             return True
         return False
 
-    # Previously rejected (never alerted) -> re-check if price dropped or TTL passed
     last_price = prev["last_review_price"]
     if curr_price and last_price and curr_price <= last_price * (1 - cfg.redrop_pct / 100):
         return True
@@ -1531,7 +1553,6 @@ def review_with_ai(cfg: Config, deals: list[Deal], client=None) -> tuple[dict[in
             if v.id in valid_ids and v.score >= cfg.min_ai_score:
                 approved[v.id] = v
 
-    # Safety net: guarantee real DB price drops (>= direct_drop_pct) are never silently missed
     for d in deals:
         if d.id in approved:
             continue
@@ -1546,7 +1567,7 @@ def review_with_ai(cfg: Config, deals: list[Deal], client=None) -> tuple[dict[in
 
 
 # --------------------------------------------------------------------------- #
-# Telegram (Individual Hot Alerts + Clean Digest with Before/After & Savings)
+# Telegram (Individual Hot Alerts + Clean Digest with Accurate Before/After)
 # --------------------------------------------------------------------------- #
 def with_affiliate(url: str, tag: str) -> str:
     return f"{url}?tag={tag}" if tag else url
@@ -1564,6 +1585,19 @@ def seller_line(d: Deal) -> str:
     if d.sold_by_amazon is False:
         return "🛒 البائع: طرف ثالث"
     return ""
+
+
+def format_coupon_line(d: Deal) -> str:
+    if not d.coupon:
+        return ""
+    esc = html.escape
+    is_pay_phrase = bool(_COUPON_PAY_RE.search(d.coupon.translate(_AR_DIGITS)))
+    if is_pay_phrase and d.coupon_savings_aed:
+        return f"🎟️ الكوبون: خصم <b>AED {d.coupon_savings_aed:,.2f}</b> عند تفعيل القسيمة"
+    note = f"🎟️ الكوبون: {esc(d.coupon)}"
+    if d.coupon_savings_aed:
+        note += f" (يوفّر AED {d.coupon_savings_aed:,.2f})"
+    return note
 
 
 def format_message(d: Deal, v: Verdict, cfg: Config) -> str:
@@ -1592,11 +1626,9 @@ def format_message(d: Deal, v: Verdict, cfg: Config) -> str:
         if d.discount_pct:
             lines.append(f"🏷️ خصم ظاهر: {d.discount_pct:g}%")
 
-    if d.coupon:
-        coupon_note = f"🎟️ الكوبون: {esc(d.coupon)}"
-        if d.coupon_savings_aed:
-            coupon_note += f" (تفعيل القسيمة يوفّر AED {d.coupon_savings_aed:,.2f})"
-        lines.append(coupon_note)
+    c_line = format_coupon_line(d)
+    if c_line:
+        lines.append(c_line)
 
     s_line = seller_line(d)
     if s_line:
@@ -1649,7 +1681,11 @@ def format_digest_chunks(
 
         tags = []
         if d.coupon:
-            tags.append(f"🎟️ {esc(d.coupon[:40])}")
+            is_pay = bool(_COUPON_PAY_RE.search(d.coupon.translate(_AR_DIGITS)))
+            if is_pay and d.coupon_savings_aed:
+                tags.append(f"🎟️ قسيمة AED {d.coupon_savings_aed:,.2f}")
+            else:
+                tags.append(f"🎟️ {esc(d.coupon[:40])}")
         if d.instant_drop_pct and d.instant_drop_pct >= 5:
             tags.append(f"هبوط {d.instant_drop_pct:g}%")
         if d.is_all_time_low:
