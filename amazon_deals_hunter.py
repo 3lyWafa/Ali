@@ -15,7 +15,9 @@ HISTORY_FILE = "sent_deals.json"
 
 TARGET_PAGES = [
     {"source": "عروض اليوم (Deals)", "url": "https://www.amazon.ae/gp/goldbox"},
-    {"source": "أمازون ويرهاوس (Warehouse)", "url": "https://www.amazon.ae/s?i=warehouse-deals&s=review-rank"}
+    {"source": "أمازون ويرهاوس (Warehouse)", "url": "https://www.amazon.ae/s?i=warehouse-deals&s=review-rank"},
+    {"source": "الأكثر مبيعاً - إلكترونيات", "url": "https://www.amazon.ae/gp/bestsellers/electronics"},
+    {"source": "الأكثر مبيعاً - سوبرماركت", "url": "https://www.amazon.ae/gp/bestsellers/grocery"}
 ]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -30,7 +32,7 @@ def save_sent_deals(sent_set):
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
         json.dump(list(sent_set), f, ensure_ascii=False, indent=2)
 
-def scrape_all_pages(max_per_page=25):
+def scrape_all_pages(max_per_page=50):
     deals = []
     seen_urls = set()
 
@@ -63,12 +65,13 @@ def scrape_all_pages(max_per_page=25):
 
                 print(f"   عنوان الصفحة: {page.title()}")
 
-                for _ in range(2):
-                    page.mouse.wheel(0, 1500)
+                # تمرير أعمق لتحميل حتى 50 منتج
+                for _ in range(4):
+                    page.mouse.wheel(0, 1800)
                     page.wait_for_timeout(1500)
 
-                # البحث عن المنتجات باستخدام بطاقات العروض أو data-asin
-                cards = page.locator('[data-testid="product-card"], div[data-asin]:not([data-asin=""])').all()
+                # البحث عن المنتجات في العروض و Warehouse و Bestsellers
+                cards = page.locator('[data-testid="product-card"], div[data-asin]:not([data-asin=""]), .zg-grid-general-faceout').all()
                 print(f"   تم العثور على {len(cards)} منتج.")
 
                 count = 0
@@ -137,7 +140,7 @@ def send_telegram_alert(message):
 
 def run_hunter():
     sent_deals = load_sent_deals()
-    raw_deals = scrape_all_pages(max_per_page=25)
+    raw_deals = scrape_all_pages(max_per_page=50)
     new_deals = [d for d in raw_deals if d["url"] not in sent_deals]
 
     print(f"إجمالي المنتجات الجديدة للتحليل: {len(new_deals)}")
