@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
 """
-Amazon.ae NOW (/tez/) Smart Deal Hunter
-=======================================
-Dedicated price-drop & deal hunter for Amazon Now (Tez quick-commerce on Amazon.ae).
-
+Amazon.ae NOW (/tez/) Smart Deal Hunter — v2 (JSON Network Sniffer + SPA Extractor)
+===================================================================================
 Pipeline:
-1. Optionally loads location/session cookies (AMAZON_COOKIES_JSON) so /tez/ shows local dark-store stock & prices.
-2. Scrapes Amazon Now /tez/ category & collection pages using SPA-aware extraction + visual strikethrough detection.
-3. Tracks price history in a dedicated SQLite DB (deals_now.db): instant drop, 30d median, 365d median & all-time low.
-4. Enriches top candidates from /dp/ASIN to guarantee exact #productTitle, ratings & hidden coupons.
-5. Gemini scores deals specifically for UAE quick-commerce, fresh produce & grocery value (AED).
+1. Loads location/session cookies (AMAZON_COOKIES_JSON) so /tez/ shows local UAE dark-store stock & prices.
+2. Scrapes Amazon Now /tez/ pages via BOTH:
+   - Network JSON interception (captures raw API product payloads directly)
+   - SPA-aware DOM extraction + visual strikethrough detection
+3. Tracks price history in SQLite (deals_now.db): instant drop, 30d/365d median & all-time low.
+4. Enriches top candidates from /dp/ASIN for exact #productTitle, ratings & hidden coupons.
+5. Gemini scores deals for UAE quick-commerce, fresh produce & grocery value (AED).
 6. Two-tier Telegram alerts (distinct ⚡ Amazon Now branding, strictly no repeats unless price drops further).
-
-Usage:
-    python amazon_now_hunter.py
-    python amazon_now_hunter.py --dry-run
-    python amazon_now_hunter.py --debug
 """
 from __future__ import annotations
 
@@ -36,7 +31,6 @@ from urllib.parse import urljoin, urlparse
 import requests
 from google import genai
 from google.genai import types
-from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 from pydantic import BaseModel
 
@@ -54,21 +48,22 @@ class Config:
     telegram_token: str
     telegram_chat_id: str
     gemini_model: str = "gemini-3.5-flash-lite"
-    now_urls_raw: str = ""            # Optional override/extra URLs: "Label|URL" separated by newlines or ';'
-    cookies_json: str = ""            # Optional exported cookies JSON (pins delivery location for /tez/)
-    min_discount: float = 10.0        # explicit discount % needed to become a candidate
-    instant_drop_pct: float = 8.0     # drop vs. last recorded price (works immediately after 1 sample)
-    hist_drop_pct: float = 10.0       # drop vs. 30d/365d median
-    direct_drop_pct: float = 15.0     # safety net: real DB drop % always included even if AI skips it
-    min_price_aed: float = 4.0        # low enough to catch real Fruits & Vegetables / daily essentials deals
+    now_urls_raw: str = ""
+    cookies_json: str = ""
+    mobile_mode: bool = False         # Set NOW_MOBILE=1 if /tez/ serves better layout on mobile viewport
+    min_discount: float = 10.0
+    instant_drop_pct: float = 8.0
+    hist_drop_pct: float = 10.0
+    direct_drop_pct: float = 15.0
+    min_price_aed: float = 4.0
     hist_min_samples: int = 3
     hist_year_days: int = 365
-    redrop_pct: float = 5.0           # alerted deals ONLY repeat if price drops >= this % below last alerted price
-    review_ttl_days: int = 2          # re-review rejected (never alerted) items after N days
-    min_ai_score: int = 5             # 5-6 go to Digest, 7+ go as Hot Alerts
+    redrop_pct: float = 5.0           # Alerted deals ONLY repeat if price drops >= this % below last alerted price
+    review_ttl_days: int = 2
+    min_ai_score: int = 5
     hot_ai_score: int = 7
     send_digest: bool = True
-    enrich_details: bool = True       # visit /dp/ASIN for top candidates to get exact title, rating & coupons
+    enrich_details: bool = True
     max_enrich_items: int = 35
     max_items_per_target: int = 350   # 0 = scroll until the very end
     max_ai_items: int = 140
@@ -113,6 +108,7 @@ class Config:
             gemini_model=os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite",
             now_urls_raw=os.environ.get("NOW_URLS", "").strip(),
             cookies_json=os.environ.get("AMAZON_COOKIES_JSON", "").strip(),
+            mobile_mode=flag("NOW_MOBILE", False),
             min_discount=num("NOW_MIN_DISCOUNT", 10.0),
             instant_drop_pct=num("NOW_INSTANT_DROP_PCT", 8.0),
             hist_drop_pct=num("NOW_HIST_DROP_PCT", 10.0),
@@ -150,7 +146,6 @@ class Target:
     is_infinite: bool = True
 
 
-# Real Amazon.ae Now (/tez/) targets — can also be overridden/expanded via NOW_URLS env var
 DEFAULT_TARGETS = [
     Target(
         "أمازون ناو — أهم العروض (Top Deals)",
@@ -170,10 +165,8 @@ DEFAULT_TARGETS = [
 
 
 def build_targets(cfg: Config) -> list[Target]:
-    """Parse custom NOW_URLS env var (supports 'Name|URL' or plain URL, separated by newline or ';')."""
     if not cfg.now_urls_raw:
         return DEFAULT_TARGETS
-
     targets: list[Target] = []
     entries = re.split(r"[\n;]+", cfg.now_urls_raw)
     for idx, raw in enumerate(entries, 1):
@@ -244,7 +237,7 @@ ASIN_RE = re.compile(
     r"(?:/(?:dp|gp/product|gp/aw/d|alm/product|tez/product)/|[?&]asin=)([A-Z0-9]{10})(?:[/?#&]|$)",
     re.I,
 )
-ASIN_ONLY_RE = re.compile(r"[A-Z0-9]{10}")
+ASIN_ONLY_RE = re.compile(r"^[A-Z0-9]{10}$")
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 _NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _TEXT_PRICE_RE = re.compile(
@@ -280,7 +273,7 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def clean_text(s: str | None) -> str:
-    s = _CTRL_RE.sub(" ", s or "")
+    s = _CTRL_RE.sub(" ", str(s or ""))
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -289,7 +282,7 @@ def is_noise_title(s: str | None) -> bool:
     if len(t) < 5:
         return True
     low = t.lower()
-    if low in ("amazon", "amazon.ae", "amazon now", "deal", "deals", "sponsored", "product image", "add"):
+    if low in ("amazon", "amazon.ae", "amazon now", "now", "deal", "deals", "sponsored", "product image", "add"):
         return True
     if _NOISE_TITLE_RE.match(t):
         return True
@@ -301,10 +294,19 @@ def is_noise_title(s: str | None) -> bool:
     return False
 
 
-def parse_price(s: str | None) -> float | None:
-    if not s:
+def parse_price(val) -> float | None:
+    if val is None or isinstance(val, bool):
         return None
-    m = _NUM_RE.search(s.translate(_AR_DIGITS))
+    if isinstance(val, (int, float)):
+        return float(val) if val > 0 else None
+    if isinstance(val, dict):
+        for k in ("amount", "value", "price", "numericValue", "displayString", "formattedPrice", "text"):
+            if k in val:
+                p = parse_price(val[k])
+                if p:
+                    return p
+        return None
+    m = _NUM_RE.search(str(val).translate(_AR_DIGITS))
     if not m:
         return None
     try:
@@ -314,28 +316,32 @@ def parse_price(s: str | None) -> float | None:
     return value if value > 0 else None
 
 
-def parse_rating(s: str | None) -> float | None:
-    if not s:
+def parse_rating(val) -> float | None:
+    if val is None or isinstance(val, bool):
         return None
-    m = _NUM_RE.search(s.translate(_AR_DIGITS))
+    if isinstance(val, (int, float)):
+        return float(val) if 0 < val <= 5.0 else None
+    m = _NUM_RE.search(str(val).translate(_AR_DIGITS))
     if not m:
         return None
     try:
-        val = float(m.group().replace(",", ""))
-        return val if 0 < val <= 5.0 else None
+        v = float(m.group().replace(",", ""))
+        return v if 0 < v <= 5.0 else None
     except ValueError:
         return None
 
 
-def parse_int(s: str | None) -> int | None:
-    if not s:
+def parse_int(val) -> int | None:
+    if val is None or isinstance(val, bool):
         return None
-    m = _NUM_RE.search(s.translate(_AR_DIGITS))
+    if isinstance(val, (int, float)):
+        return int(val) if val >= 0 else None
+    m = _NUM_RE.search(str(val).translate(_AR_DIGITS))
     if not m:
         return None
     try:
-        val = int(float(m.group().replace(",", "")))
-        return val if val >= 0 else None
+        v = int(float(m.group().replace(",", "")))
+        return v if v >= 0 else None
     except ValueError:
         return None
 
@@ -420,7 +426,6 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
     if price is None:
         nums = prices_in_text(text)
         if nums:
-            # If old_price already found via strikethrough, avoid picking it as current price
             if old_price and len(nums) > 1:
                 lower = [n for n in nums if n < old_price]
                 price = lower[0] if lower else nums[0]
@@ -433,10 +438,10 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
     if old_price and price and old_price <= price:
         old_price = None
 
-    discount = None
+    discount = parse_price(raw.get("discount_pct"))
     if price and old_price and old_price > price:
         discount = round((1 - price / old_price) * 100, 1)
-    else:
+    elif discount is None:
         m = _BADGE_RE.search(text)
         if m:
             discount = float(m.group(1) or m.group(2) or m.group(3))
@@ -461,6 +466,97 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
         coupon=clean_coupon(raw.get("coupon") or ""),
         unit_info=clean_text(unit_m.group(0)) if unit_m else "",
     )
+
+
+# --------------------------------------------------------------------------- #
+# Network JSON Sniffer (extracts /tez/ products directly from API responses)
+# --------------------------------------------------------------------------- #
+def _first_str(d: dict, keys: tuple[str, ...]) -> str:
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+        if isinstance(v, dict):
+            for sk in ("displayString", "text", "value", "label", "url", "src"):
+                sv = v.get(sk)
+                if isinstance(sv, str) and sv.strip():
+                    return sv.strip()
+    return ""
+
+
+def _first_price(d: dict, keys: tuple[str, ...]) -> float | None:
+    for k in keys:
+        if k in d:
+            p = parse_price(d[k])
+            if p:
+                return p
+    return None
+
+
+def extract_products_from_json(obj, out: dict[str, dict], depth: int = 0) -> None:
+    """Recursively walk /tez/ JSON responses to find product items with ASIN + price/title."""
+    if depth > 22 or obj is None:
+        return
+    if isinstance(obj, list):
+        for item in obj:
+            extract_products_from_json(item, out, depth + 1)
+        return
+    if not isinstance(obj, dict):
+        return
+
+    asin = ""
+    for ak in ("asin", "ASIN", "productAsin", "itemAsin", "asinId"):
+        val = obj.get(ak)
+        if isinstance(val, str) and ASIN_ONLY_RE.fullmatch(val.strip().upper()):
+            asin = val.strip().upper()
+            break
+
+    if asin:
+        title = _first_str(obj, ("title", "productTitle", "name", "displayTitle", "itemTitle", "shortTitle"))
+        price = _first_price(
+            obj,
+            ("buyingPrice", "dealPrice", "salePrice", "price", "priceToPay", "currentPrice", "offerPrice"),
+        )
+        old_price = _first_price(
+            obj,
+            ("basisPrice", "listPrice", "mrp", "strikeThroughPrice", "wasPrice", "originalPrice", "regularPrice"),
+        )
+        # Some Amazon APIs wrap prices inside a nested "pricing" / "priceInfo" / "offer" object
+        for pwrap in ("pricing", "priceInfo", "priceDetails", "offer", "buyingOption"):
+            sub = obj.get(pwrap)
+            if isinstance(sub, dict):
+                if price is None:
+                    price = _first_price(sub, ("buyingPrice", "dealPrice", "priceToPay", "price", "amount"))
+                if old_price is None:
+                    old_price = _first_price(sub, ("basisPrice", "listPrice", "mrp", "wasPrice", "strikeThroughPrice"))
+
+        discount = _first_price(obj, ("discountPercentage", "savingsPercentage", "percentOff", "discount"))
+        image = _first_str(obj, ("imageUrl", "image", "imgUrl", "mainImage", "thumbnailUrl", "productImage"))
+        if image and not image.startswith("http"):
+            image = ""
+
+        if title or price:
+            row = {
+                "asin": asin,
+                "href": f"/dp/{asin}",
+                "title_full": title,
+                "link_title": "",
+                "title": title,
+                "img_alt": "",
+                "price": str(price) if price else "",
+                "old_price": str(old_price) if old_price else "",
+                "discount_pct": str(discount) if discount else "",
+                "rating": "",
+                "reviews": "",
+                "coupon": _first_str(obj, ("couponText", "voucherText", "coupon")),
+                "text": "",
+                "image": image,
+            }
+            out[asin] = merge_row(out[asin], row) if asin in out else row
+
+    for v in obj.values():
+        if isinstance(v, (dict, list)):
+            extract_products_from_json(v, out, depth + 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -631,10 +727,11 @@ def candidate_priority(d: Deal) -> float:
 
 
 # --------------------------------------------------------------------------- #
-# Cookies loader (for local Amazon Now /tez/ address/session)
+# Cookies loader (pins UAE delivery address for /tez/)
 # --------------------------------------------------------------------------- #
 def load_cookies_into_context(context, raw_json: str) -> int:
     if not raw_json:
+        log.warning("AMAZON_COOKIES_JSON is empty — /tez/ may require a UAE delivery address to show products.")
         return 0
     try:
         items = json.loads(raw_json)
@@ -684,17 +781,8 @@ def load_cookies_into_context(context, raw_json: str) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# Scraping (Amazon Now /tez/ SPA + standard Amazon grids)
+# Scraping (Amazon Now /tez/ SPA + JSON Sniffer)
 # --------------------------------------------------------------------------- #
-NOW_WAIT_SELECTOR = (
-    'a[href*="/dp/"], '
-    'a[href*="/gp/product/"], '
-    'a[href*="asin="], '
-    'div[data-asin]:not([data-asin=""]), '
-    '[data-testid*="product-card"], '
-    '[data-component-type="s-search-result"]'
-)
-
 JS_EXTRACT_TEZ_AND_NOW = r"""
 () => {
   const results = [];
@@ -758,7 +846,6 @@ JS_EXTRACT_TEZ_AND_NOW = r"""
     });
   };
 
-  // 1. Standard Amazon / ALM / Tez card selectors
   const cardSel = [
     '[data-component-type="s-search-result"]',
     '[data-testid="product-card"]',
@@ -771,7 +858,6 @@ JS_EXTRACT_TEZ_AND_NOW = r"""
   ].join(', ');
   document.querySelectorAll(cardSel).forEach(el => extractCard(el));
 
-  // 2. Universal /tez/ React SPA fallback: climb up from every product link to its card wrapper
   const asinRegex = /(?:\/dp\/|\/gp\/product\/|\/alm\/product\/|\/tez\/product\/|[?&]asin=)([A-Z0-9]{10})/i;
   document.querySelectorAll('a[href*="/dp/"], a[href*="/gp/product/"], a[href*="asin="]').forEach(a => {
     const href = a.getAttribute('href') || '';
@@ -817,7 +903,7 @@ JS_EXTRACT_PRODUCT_DETAILS = r"""
     return el ? (el.innerText || el.textContent || '').trim() : '';
   };
 
-  const title = txt('#productTitle');
+  const title = txt('#productTitle') || txt('#title');
 
   let seller =
     txt('[offer-display-feature-name="desktop-merchant-info"] .offer-display-feature-text-message') ||
@@ -847,11 +933,13 @@ JS_EXTRACT_PRODUCT_DETAILS = r"""
 
   const price =
     txt('#corePriceDisplay_desktop_feature_div .a-price:not(.a-text-price) .a-offscreen') ||
+    txt('#corePriceDisplay_mobile_feature_div .a-price:not(.a-text-price) .a-offscreen') ||
     txt('#corePrice_feature_div .a-price:not(.a-text-price) .a-offscreen') ||
     txt('#price_inside_buybox');
 
   const oldPrice =
     txt('#corePriceDisplay_desktop_feature_div .basisPrice .a-offscreen') ||
+    txt('#corePriceDisplay_mobile_feature_div .basisPrice .a-offscreen') ||
     txt('#corePrice_feature_div .a-price.a-text-price .a-offscreen');
 
   return { title, seller, ratingText, reviewsText, coupon, price, oldPrice };
@@ -864,8 +952,13 @@ BLOCK_TITLES = (
 )
 
 
-def default_user_agent(browser_version: str) -> str:
+def default_user_agent(browser_version: str, mobile: bool = False) -> str:
     major = browser_version.split(".")[0]
+    if mobile:
+        return (
+            "Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile Safari/537.36"
+        )
     return (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
@@ -882,28 +975,20 @@ def is_blocked(page) -> bool:
         return False
 
 
-def check_location_gate(page) -> bool:
-    """Detect if Amazon Now (/tez/) is asking for a delivery address / unavailable in default location."""
+def get_body_snippet(page, limit: int = 400) -> str:
     try:
-        snippet = (page.locator("body").inner_text(timeout=3000) or "")[:1200].lower()
-        markers = (
-            "not available at your",
-            "not serviceable",
-            "enter your delivery address",
-            "select your location",
-            "choose your location",
-            "غير متوفر في موقعك",
-            "اختر موقع التوصيل",
-        )
-        return any(m in snippet for m in markers)
+        txt = page.locator("body").inner_text(timeout=3000) or ""
+        return clean_text(txt)[:limit]
     except Exception:
-        return False
+        return ""
 
 
 def merge_row(prev: dict, row: dict) -> dict:
-    """Keep the richer fields when the same ASIN is seen multiple times across scroll rounds."""
     merged = dict(prev)
-    for field in ("price", "old_price", "title_full", "link_title", "img_alt", "rating", "reviews", "coupon", "image"):
+    for field in (
+        "price", "old_price", "discount_pct", "title_full", "link_title",
+        "img_alt", "rating", "reviews", "coupon", "image",
+    ):
         if not merged.get(field) and row.get(field):
             merged[field] = row[field]
     if len(row.get("text") or "") > len(merged.get("text") or ""):
@@ -911,16 +996,29 @@ def merge_row(prev: dict, row: dict) -> dict:
     return merged
 
 
-def collect_cards(page, want: int, is_infinite: bool = True) -> list[dict]:
+def collect_cards(page, api_rows: dict[str, dict], want: int, is_infinite: bool = True) -> list[dict]:
     collected: dict[str, dict] = {}
-    max_rounds = 100 if is_infinite else 24
+    max_rounds = 90 if is_infinite else 24
     scroll_step = 850 if is_infinite else 1350
     max_stale = 6 if is_infinite else 4
     stale = 0
 
     for round_idx in range(max_rounds):
-        batch = page.evaluate(JS_EXTRACT_TEZ_AND_NOW)
         new_count = 0
+
+        # 1. Absorb anything captured from /tez/ background JSON APIs
+        for k, row in list(api_rows.items()):
+            if k not in collected:
+                collected[k] = row
+                new_count += 1
+            else:
+                collected[k] = merge_row(collected[k], row)
+
+        # 2. Extract from visible DOM
+        try:
+            batch = page.evaluate(JS_EXTRACT_TEZ_AND_NOW)
+        except Exception:
+            batch = []
         for row in batch:
             asin = (row.get("asin") or "").strip().upper()
             if not ASIN_ONLY_RE.fullmatch(asin):
@@ -963,7 +1061,6 @@ def collect_cards(page, want: int, is_infinite: bool = True) -> list[dict]:
         if round_idx > 0 and stale >= max_stale:
             break
 
-        # Scroll both via mouse wheel and window.scrollBy fallback (handles SPA containers cleanly)
         prev_y = page.evaluate("() => window.scrollY")
         page.mouse.wheel(0, scroll_step)
         page.wait_for_timeout(200)
@@ -1011,25 +1108,63 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] |
     for page_num in range(1, target.max_pages + 1):
         loaded = False
         for attempt in range(1, cfg.page_retries + 1):
+            api_rows: dict[str, dict] = {}
+
+            def on_response(resp):
+                try:
+                    if resp.status != 200:
+                        return
+                    if "amazon.ae" not in resp.url:
+                        return
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "json" not in ctype and "/tez/" not in resp.url:
+                        return
+                    data = resp.json()
+                    extract_products_from_json(data, api_rows)
+                except Exception:
+                    pass
+
+            page.on("response", on_response)
             try:
                 log.info("Fetching %s (page %d/%d, attempt %d)", target.name, page_num, target.max_pages, attempt)
                 resp = page.goto(current_url, timeout=45_000, wait_until="domcontentloaded")
                 if resp is not None and resp.status >= 400:
                     raise ScrapeError(f"HTTP {resp.status}")
-                log.info("%s title: %s", target.name, page.title())
+                log.info("%s title: %s | url: %s", target.name, page.title(), page.url[:110])
                 if is_blocked(page):
                     raise ScrapeError(f"blocked / captcha (title={page.title()!r})")
-                try:
-                    page.wait_for_selector(NOW_WAIT_SELECTOR, timeout=25_000)
-                except PWTimeout:
-                    if check_location_gate(page):
-                        raise ScrapeError(
-                            "Amazon Now (/tez/) requires a UAE delivery address — export cookies into AMAZON_COOKIES_JSON"
-                        )
-                    raise ScrapeError("no Amazon Now product cards appeared")
-                # Let /tez/ React hydration finish rendering prices & strikethrough styles
-                page.wait_for_timeout(1800)
-                rows = collect_cards(page, want=cfg.max_items_per_target, is_infinite=target.is_infinite)
+
+                # Wait up to 20s for either JSON API products OR DOM cards/prices to appear
+                ready = False
+                for _ in range(20):
+                    if api_rows:
+                        ready = True
+                        break
+                    has_dom = page.evaluate(
+                        r"""() => {
+                          if (document.querySelector('a[href*="/dp/"], div[data-asin]:not([data-asin=""])')) return true;
+                          const t = document.body ? (document.body.innerText || '') : '';
+                          return /\bAED\s*\d|\d\s*درهم/i.test(t);
+                        }"""
+                    )
+                    if has_dom:
+                        ready = True
+                        break
+                    page.wait_for_timeout(1000)
+
+                if not ready:
+                    snippet = get_body_snippet(page, 450)
+                    log.warning("%s page content snippet: %s", target.name, snippet or "<empty body>")
+                    raise ScrapeError("no Amazon Now products loaded (see snippet above — likely needs UAE cookies)")
+
+                page.wait_for_timeout(1500)
+                rows = collect_cards(page, api_rows, want=cfg.max_items_per_target, is_infinite=target.is_infinite)
+                log.info("%s: %d DOM+API rows (%d from JSON API)", target.name, len(rows), len(api_rows))
+                if not rows:
+                    snippet = get_body_snippet(page, 450)
+                    log.warning("%s rendered prices but 0 cards extracted. Snippet: %s", target.name, snippet)
+                    raise ScrapeError("0 cards extracted")
+
                 for row in rows:
                     k = (row.get("asin") or "").strip().upper() or (row.get("href") or "").split("?")[0]
                     if not k:
@@ -1043,6 +1178,11 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] |
                     dump_debug(page, target)
                 if attempt < cfg.page_retries:
                     time.sleep(random.uniform(3, 6) * attempt)
+            finally:
+                try:
+                    page.remove_listener("response", on_response)
+                except Exception:
+                    pass
 
         if not loaded:
             return list(all_rows.values()) if all_rows else None
@@ -1120,7 +1260,7 @@ def enrich_candidates(context, candidates: list[Deal], cfg: Config) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Gemini review (Tailored for Amazon Now UAE groceries, fresh produce & essentials)
+# Gemini review
 # --------------------------------------------------------------------------- #
 def build_system_prompt(cfg: Config) -> str:
     return f"""You are a sharp shopping advisor for Amazon Now on Amazon.ae (UAE ultra-fast grocery, fresh fruits & vegetables, household & daily essentials delivery, prices in AED).
@@ -1139,7 +1279,7 @@ Score EVERY worthwhile deal from 1 to 10:
 - 1-4: Trivial tiny discount (e.g., 5% off a 5 AED item), inflated fake "was" price, very poor rating (< 3.5), or filler. (Omit items scoring below {cfg.min_ai_score}).
 
 Guidelines:
-1. Fresh Fruits & Vegetables are welcome! Good 15%+ discounts or real price drops on fresh produce (berries, avocados, tomatoes, fruit boxes, salads, etc.) deserve 5-8 depending on value.
+1. Fresh Fruits & Vegetables are welcome! Good 15%+ discounts or real price drops on fresh produce deserve 5-8 depending on value.
 2. Also prioritize practical household value: coffee, tea, dairy, pantry staples, cooking oils, cleaning/laundry, personal care, baby care, quick electronics/cables, multi-packs.
 3. Trust our own DB signals strongly (instant_drop_pct, vs_30d_median_pct, vs_365d_median_pct, is_all_time_low).
 4. Factor coupons in as extra real savings and mention them in Arabic.
@@ -1225,7 +1365,7 @@ def review_with_ai(cfg: Config, deals: list[Deal], client=None) -> tuple[dict[in
 
 
 # --------------------------------------------------------------------------- #
-# Telegram (⚡ Amazon Now Branding: Hot Alerts + Clean Digest)
+# Telegram
 # --------------------------------------------------------------------------- #
 def with_affiliate(url: str, tag: str) -> str:
     return f"{url}?tag={tag}" if tag else url
@@ -1392,7 +1532,7 @@ def health_alert(cfg: Config, store: Store, tg: Telegram, failed: list[str], now
         return
     text = (
         "⚠️ <b>صائد عروض Amazon Now متوقف</b>\n"
-        "فشل جلب الصفحات (تأكد من تحديث كوكيز الموقع AMAZON_COOKIES_JSON أو الروابط):\n"
+        "فشل جلب الصفحات (تأكد من إضافة/تحديث كوكيز الموقع AMAZON_COOKIES_JSON):\n"
         + "\n".join(f"• {html.escape(n)}" for n in failed)
     )
     if tg.send_text(text):
@@ -1415,12 +1555,16 @@ def run(cfg: Config, debug: bool = False) -> int:
                 headless=cfg.headless, args=["--disable-blink-features=AutomationControlled"]
             )
             try:
-                context = browser.new_context(
-                    user_agent=cfg.user_agent or default_user_agent(browser.version),
-                    viewport={"width": 1366, "height": 768},
-                    locale="en-AE",
-                    timezone_id="Asia/Dubai",
-                )
+                ctx_kwargs = {
+                    "user_agent": cfg.user_agent or default_user_agent(browser.version, mobile=cfg.mobile_mode),
+                    "viewport": {"width": 412, "height": 915} if cfg.mobile_mode else {"width": 1366, "height": 768},
+                    "locale": "en-AE",
+                    "timezone_id": "Asia/Dubai",
+                }
+                if cfg.mobile_mode:
+                    ctx_kwargs["is_mobile"] = True
+                    ctx_kwargs["has_touch"] = True
+                context = browser.new_context(**ctx_kwargs)
                 load_cookies_into_context(context, cfg.cookies_json)
                 context.route(
                     "**/*",
@@ -1433,7 +1577,7 @@ def run(cfg: Config, debug: bool = False) -> int:
 
                 try:
                     page.goto(BASE_URL, timeout=30_000, wait_until="domcontentloaded")
-                    page.wait_for_timeout(random.randint(1500, 2800))
+                    page.wait_for_timeout(random.randint(1500, 2500))
                 except Exception as e:
                     log.warning("Warm-up visit failed: %s", e)
 
