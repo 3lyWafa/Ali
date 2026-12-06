@@ -29,11 +29,12 @@ jobs:
           pip install playwright google-genai requests
           playwright install chromium
 
-      - name: Run Deals Hunter
+    - name: Run Deals Hunter
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WATCHLIST_URL: ${{ secrets.WATCHLIST_URL }}
         run: python amazon_deals_hunter.py
 
       - name: Save sent deals history
