@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: amazon-deals-hunter
+  cancel-in-progress: false
+
 jobs:
   hunt-deals:
     runs-on: ubuntu-latest
@@ -37,6 +41,8 @@ jobs:
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add deals.db || true
-          git diff --staged --quiet || git commit -m "Update deals db"
-          git pull --rebase origin main
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "Update deals db"
+            git pull --rebase origin main
+            git push
+          fi
