@@ -29,7 +29,7 @@ jobs:
           pip install playwright google-genai requests
           playwright install chromium
 
-    - name: Run Deals Hunter
+      - name: Run Deals Hunter
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
