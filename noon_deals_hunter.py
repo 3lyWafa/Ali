@@ -10,18 +10,20 @@ Pipeline:
    fallback so scraping stays accurate even when Noon rotates CSS class hashes.
 3. Anti-HTTP2/Akamai hardening: defaults to Firefox with HTTP/2 & HTTP/3 disabled (or real Chrome/Chromium),
    native OS fingerprint (no Windows UA mismatch on Linux), plus optional authenticated proxy support.
-4. Track personal Noon product URLs (NOON_WATCHLIST_URLS or noon_watchlist.txt) and alert immediately
+4. Strict coupon validation: NEVER double-discounts regular Noon discount badges (e.g. 'خصم 30%').
+   Only genuinely ADDITIONAL coupons/promo codes ('خصم إضافي' / 'Extra' / 'Use code') are subtracted.
+5. Track personal Noon product URLs (NOON_WATCHLIST_URLS or noon_watchlist.txt) and alert immediately
    on any price drop, price increase, or restock/out-of-stock change.
-5. Save price snapshots in SQLite (noon_deals.db) and compare against last-seen price, previous change,
+6. Save price snapshots in SQLite (noon_deals.db) and compare against last-seen price, previous change,
    30d/365d medians, and all-time DB min/max.
-6. Separate regular Noon coupons/discounts from Bank/Card offers (Mashreq Noon VIP, ENBD, ADCB, Tabby, etc.):
-   - Primary price & savings = Real Noon price (after Noon discount / standard coupon ONLY).
+7. Separate regular Noon coupons/discounts from Bank/Card offers (Mashreq Noon VIP, ENBD, ADCB, Tabby, etc.):
+   - Primary price & savings = Real Noon price (after Noon discount / verified EXTRA coupon ONLY).
    - Bank/Card discounts are calculated & displayed in a separate optional line.
-7. Hidden Value-Gem Lane: admits high-value / low-price branded or top-rated items even WITHOUT a discount badge.
-8. Price Glitch Radar fast-tracks extreme anomalies to /p/ product page verification (live price & stock)
+8. Hidden Value-Gem Lane: admits high-value / low-price branded or top-rated items even WITHOUT a discount badge.
+9. Price Glitch Radar fast-tracks extreme anomalies to /p/ product page verification (live price & stock)
    and sends immediate urgent alerts before regular deals.
-9. Gemini reviews candidates with a UAE Market Trader & Value-for-Money mindset (resale_steal / value_gem / deal).
-10. Two-tier Telegram alerts (Hot individual photo alerts + Clean Digest, strictly no repeats unless price drops).
+10. Gemini reviews candidates with a UAE Market Trader & Value-for-Money mindset (resale_steal / value_gem / deal).
+11. Two-tier Telegram alerts (Hot individual photo alerts + Clean Digest, strictly no repeats unless price drops).
 
 Usage:
     python noon_deals_hunter.py
@@ -353,7 +355,7 @@ class Deal:
     in_stock: bool | None = None
     rating: float | None = None
     reviews_count: int | None = None
-    # Standard Noon coupon / promo (available to everyone)
+    # Verified EXTRA Noon coupon/promo ONLY (never the regular price discount badge)
     coupon: str = ""
     coupon_savings_aed: float | None = None
     # Net Noon price & savings (WITHOUT bank promos)
@@ -413,7 +415,7 @@ class ScrapeError(Exception):
 
 
 # --------------------------------------------------------------------------- #
-# Parsing, Noon SKU, Coupon, Bank Promo & Value-Gem Helpers
+# Parsing, Noon SKU, Strict Extra-Coupon, Bank Promo & Value-Gem Helpers
 # --------------------------------------------------------------------------- #
 NOON_SKU_RE = re.compile(r"/([NZ][A-Z0-9]{7,20})/p(?:/|[?#]|$)", re.I)
 NOON_SKU_ONLY_RE = re.compile(r"^[NZ][A-Z0-9]{7,20}$", re.I)
@@ -456,7 +458,14 @@ _JUNK_GEM_RE = re.compile(
     re.I,
 )
 
-# Detect Bank / Card / BNPL offers (including Mashreq Noon VIP card) so they NEVER mix into standard Noon prices
+# Monthly installment lines (NOT a discount or coupon)
+_INSTALLMENT_RE = re.compile(
+    r"\b(?:installments?|emi|monthly\s*payments?|0%\s*(?:interest|profit)|pay\s*in\s*\d+\s*interest[- ]free)\b|"
+    r"(?:قس[ّط]ها|دفعة\s*شهرية|بدون\s*فوائد|أقساط\s*شهرية|تقسيط\s*شهري)",
+    re.I,
+)
+
+# Detect Bank / Card / BNPL discount offers (including Mashreq Noon VIP card)
 _BANK_PROMO_RE = re.compile(
     r"\b(?:bank|credit\s*card|debit\s*card|cardholder|mastercard|visa|amex|american\s*express|"
     r"mashreq\s*noon|noon\s*vip\s*card|adcb|enbd|emirates\s*nbd|emirates\s*islamic|eib|fab|first\s*abu\s*dhabi|mashreq|dib|"
@@ -465,7 +474,7 @@ _BANK_PROMO_RE = re.compile(
     r"cashback\s+with\s+(?:mashreq|enbd|adcb|fab|visa|mastercard))\b|"
     r"(?:بنك|بطاق[ةات]|ماستركارد|ماستر\s*كارد|فيزا|ائتمان|المشرق\s*نون|بطاقة\s*نون|"
     r"الإمارات\s*الإسلامي|الإمارات\s*دبي|أبوظبي\s*التجاري|أبوظبي\s*الأول|أبوظبي\s*الإسلامي|"
-    r"المشرق|دبي\s*الإسلامي|الشارقة\s*الإسلامي|رأس\s*الخيمة|تابي|تمارا|تقسيط|كاش\s*باك.*بطاق|عرض\s*البنك)",
+    r"المشرق|دبي\s*الإسلامي|الشارقة\s*الإسلامي|رأس\s*الخيمة|تابي|تمارا|كاش\s*باك.*بطاق|عرض\s*البنك)",
     re.I,
 )
 
@@ -504,12 +513,26 @@ _BANK_CODE_RE = re.compile(
     re.I,
 )
 
+# Plain regular discount badges (ALREADY reflected in selling price — NEVER subtract again!)
+_PLAIN_DISCOUNT_BADGE_RE = re.compile(
+    r"^\s*(?:[-−–]?\s*\d{1,2}(?:\.\d+)?\s*%\s*(?:off|خصم|توفير)?|"
+    r"(?:save|off|discount|خصم|وفر|توفير)\s*\d{1,2}(?:\.\d+)?\s*%)\s*$",
+    re.I,
+)
+
+# Strict marker for genuinely ADDITIONAL coupons/promo codes on top of current selling price
+_EXTRA_COUPON_RE = re.compile(
+    r"\b(?:extra\s+(?:\d|aed|dhs)|use\s+code|with\s+code|using\s+code|promo\s*code|coupon|voucher)\b|"
+    r"(?:خصم\s+[إا]ضافي|كود\s+خصم|استخدم\s+الكود|كوبون|قسيمة)",
+    re.I,
+)
+
 _COUPON_IN_TEXT_RE = re.compile(
     r"(?:"
-    r"(?:extra|save|get)\s+(?:AED|Dhs?\.?)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|AED|Dhs?)?\s*(?:off|cashback)?\s*(?:with\s+code|using\s+code)?\s*[A-Z0-9]{0,14}"
-    r"|(?:use\s+code|coupon|voucher)\s*:?\s*[A-Z0-9]{3,14}"
-    r"|(?:خصم\s+إضافي|وفر|توفير|كود\s+خصم|قسيمة|كوبون)\s*(?:بقيمة|حتى)?\s*(?:AED|د\.إ\.?|درهم)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|د\.إ\.?|درهم|AED)?"
-    r"|(?:استخدم\s+الكود|الكود)\s*:?\s*[A-Z0-9]{3,14}"
+    r"extra\s+(?:AED|Dhs?\.?)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|AED|Dhs?)?\s*(?:off)?(?:\s*(?:with|using)\s+code\s+[A-Z0-9]{3,14})?"
+    r"|(?:use\s+code|promo\s*code|coupon|voucher)\s*:?\s*[A-Z0-9]{3,14}"
+    r"|(?:خصم\s+[إا]ضافي|كود\s+خصم|قسيمة|كوبون)\s*(?:بقيمة|حتى)?\s*(?:AED|د\.إ\.?|درهم)?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|د\.إ\.?|درهم|AED)?"
+    r"|(?:استخدم\s+الكود|كود\s+الخصم)\s*:?\s*[A-Z0-9]{3,14}"
     r")",
     re.I,
 )
@@ -583,7 +606,26 @@ def has_reputable_brand(title: str, brand: str = "") -> bool:
 
 
 def is_bank_promo(text: str | None) -> bool:
-    return bool(text and _BANK_PROMO_RE.search(clean_text(text)))
+    c = clean_text(text)
+    if not c:
+        return False
+    if _INSTALLMENT_RE.search(c) and not re.search(r"%|خصم|كاش\s*باك|cashback|off|save", c, re.I):
+        return False
+    return bool(_BANK_PROMO_RE.search(c))
+
+
+def is_real_extra_coupon(text: str | None) -> bool:
+    """True ONLY for genuinely ADDITIONAL coupon/code offers — NEVER regular price discount badges like 'خصم 30%'."""
+    if not text:
+        return False
+    norm = clean_text(text).translate(_AR_DIGITS)
+    if len(norm) < 4:
+        return False
+    if is_bank_promo(norm) or _INSTALLMENT_RE.search(norm) or _MULTI_BUY_RE.search(norm):
+        return False
+    if _PLAIN_DISCOUNT_BADGE_RE.match(norm):
+        return False
+    return bool(_EXTRA_COUPON_RE.search(norm))
 
 
 def extract_bank_promo_from_text(text: str) -> str:
@@ -787,16 +829,16 @@ def extract_coupon_from_text(text: str) -> str:
     if not m:
         return ""
     cand = clean_coupon(m.group(0))
-    return "" if is_bank_promo(cand) else cand
+    return cand if is_real_extra_coupon(cand) else ""
 
 
 def parse_coupon_savings(coupon_text: str, base_price: float | None) -> float | None:
-    """Compute single-unit AED savings from a STANDARD Noon promo/coupon ONLY (never bank promos)."""
+    """Compute single-unit AED savings from a genuinely ADDITIONAL Noon coupon ONLY (never regular discount badges)."""
     if not coupon_text or not base_price or base_price <= 0:
         return None
-    norm = clean_text(coupon_text).translate(_AR_DIGITS)
-    if is_bank_promo(norm) or _MULTI_BUY_RE.search(norm):
+    if not is_real_extra_coupon(coupon_text):
         return None
+    norm = clean_text(coupon_text).translate(_AR_DIGITS)
 
     cap = None
     cap_m = _BANK_CAP_RE.search(norm)
@@ -809,7 +851,7 @@ def parse_coupon_savings(coupon_text: str, base_price: float | None) -> float | 
     if pm:
         try:
             pct = float(pm.group(1))
-            if 1.0 <= pct <= 70.0:
+            if 1.0 <= pct <= 40.0:
                 save = round(base_price * (pct / 100.0), 2)
                 if cap and save > cap:
                     save = round(cap, 2)
@@ -820,18 +862,24 @@ def parse_coupon_savings(coupon_text: str, base_price: float | None) -> float | 
     am = _COUPON_SAVE_AED_RE.search(stripped)
     if am:
         amt = parse_price(am.group("a") or am.group("b") or am.group("c"))
-        if amt and 0 < amt <= base_price * 0.70:
+        if amt and 0 < amt <= base_price * 0.40:
             return round(amt, 2)
 
     return None
 
 
 def recompute_savings(d: Deal) -> None:
-    """Calculate real Noon price/savings (excluding bank promos) AND optional bank price separately."""
-    if d.coupon and is_bank_promo(d.coupon):
-        if not d.bank_promo:
-            d.bank_promo = d.coupon
-        d.coupon = ""
+    """Calculate real Noon price/savings (excluding regular badge double-counting & bank promos) + optional bank line."""
+    if d.coupon:
+        if is_bank_promo(d.coupon):
+            if not d.bank_promo:
+                d.bank_promo = d.coupon
+            d.coupon = ""
+        elif not is_real_extra_coupon(d.coupon):
+            d.coupon = ""
+
+    if d.bank_promo and not is_bank_promo(d.bank_promo):
+        d.bank_promo = ""
 
     d.coupon_savings_aed = None
     d.effective_price = d.price
@@ -994,7 +1042,7 @@ def parse_api_hit(hit: dict, target: Target) -> Deal | None:
         if is_bank_promo(nt):
             if not bank_promo:
                 bank_promo = clean_coupon(nt)
-        elif re.search(r"code|coupon|extra|%|خصم|كود|كوبون|قسيمة", nt, re.I):
+        elif is_real_extra_coupon(nt):
             if not coupon:
                 coupon = clean_coupon(nt)
 
@@ -1081,7 +1129,7 @@ def parse_dom_card(raw: dict, target: Target) -> Deal | None:
     if raw_promo:
         if is_bank_promo(raw_promo):
             bank_promo = raw_promo
-        else:
+        elif is_real_extra_coupon(raw_promo):
             coupon = raw_promo
     if not coupon:
         coupon = extract_coupon_from_text(raw_text)
@@ -1560,8 +1608,9 @@ JS_EXTRACT_NOON_DOM = r"""
       card.querySelector('.oldPrice, [class*="oldPrice"], del, s');
     const ratingEl =
       card.querySelector('[class*="rating"], [data-qa*="rating"]');
+    // Only grab genuine coupon/voucher elements — NEVER regular [class*="discount"] badges!
     const promoEl =
-      card.querySelector('[class*="nudge"], [class*="promo"], [class*="discount"], [class*="coupon"]');
+      card.querySelector('[class*="coupon"], [class*="voucher"], [class*="promoCode"]');
     const img = card.querySelector('img');
 
     const htmlLow = (card.innerHTML || '').toLowerCase();
@@ -1723,9 +1772,12 @@ JS_EXTRACT_NOON_PDP = r"""
   let bankPromo = '';
   const promoLines = bodyText.split('\n').map(l => l.trim()).filter(l => l.length >= 8 && l.length <= 220);
   for (const line of promoLines) {
+    if (/قس[ّط]ها|دفعة شهرية|بدون فوائد|installment|monthly payment/i.test(line) && !/%|خصم|كاش باك|cashback/i.test(line)) {
+      continue;
+    }
     if (!bankPromo && /mashreq|enbd|adcb|fab|dib|hsbc|cbd|adib|rakbank|visa|mastercard|tabby|tamara|المشرق|الإمارات|أبوظبي|دبي الإسلامي|ماستركارد|فيزا|تابي|تمارا|بطاقة/i.test(line) && /\d/.test(line)) {
       bankPromo = line;
-    } else if (!coupon && /(?:use code|extra \d+%|coupon|voucher|خصم إضافي|كود خصم|استخدم الكود|كوبون)/i.test(line)) {
+    } else if (!coupon && /(?:use code|extra \d+%|promo code|coupon|voucher|خصم [إا]ضافي|كود خصم|استخدم الكود|كوبون|قسيمة)/i.test(line)) {
       coupon = line;
     }
   }
@@ -1917,10 +1969,10 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[Deal] |
                     else:
                         if not existing.image and d.image:
                             existing.image = d.image
-                        if not existing.coupon and d.coupon:
+                        if not existing.coupon and d.coupon and is_real_extra_coupon(d.coupon):
                             existing.coupon = d.coupon
                             recompute_savings(existing)
-                        if not existing.bank_promo and d.bank_promo:
+                        if not existing.bank_promo and d.bank_promo and is_bank_promo(d.bank_promo):
                             existing.bank_promo = d.bank_promo
                             recompute_savings(existing)
 
@@ -2101,7 +2153,7 @@ def enrich_candidates(context, candidates: list[Deal], snapshots: dict[str, dict
                     if is_bank_promo(raw_coupon):
                         if not raw_bank:
                             raw_bank = raw_coupon
-                    else:
+                    elif is_real_extra_coupon(raw_coupon):
                         d.coupon = raw_coupon
                 if raw_bank and is_bank_promo(raw_bank):
                     d.bank_promo = raw_bank
@@ -2140,8 +2192,8 @@ def build_system_prompt(cfg: Config) -> str:
 Think like a smart trader who knows real UAE street/retail prices (Dubai/Sharjah/Amazon.ae/Noon UAE) and spots BOTH genuine discounts AND underpriced high-value gems — even when Noon shows NO discount badge!
 
 Each JSON item may include:
-  id, section, brand, title, price_aed (real Noon selling price), price_before_aed,
-  price_after_noon_coupon_aed (standard Noon coupon ONLY),
+  id, section, brand, title, price_aed (real Noon selling price — already reflects any listed discount_pct), price_before_aed,
+  price_after_noon_coupon_aed (ONLY if an extra promo code applies on top of price_aed),
   savings_aed, savings_pct, discount_pct, coupon,
   optional_bank_promo (IGNORE for price fairness — judge strictly on real Noon price, NEVER Mashreq Noon card or bank promos),
   candidate_type ("unbadged_value_check" means no discount badge was shown — evaluate strictly on real market value & specs vs price!),
@@ -2162,11 +2214,11 @@ Calibration (1–10):
 - 9-10: Rare steal, way below UAE market value, huge verified DB drop, or insane specs-to-price ratio.
 - 7-8: Strong genuine deal OR standout high-value/low-price gem worth an immediate alert.
 - 5-6: Solid real discount or good value-for-money find worth showing in the digest.
-- 1-4: Fake inflated "was" price (very common on Noon — be ruthless against fake 70% off on generic brands!), ordinary retail price with no edge (for unbadged_value_check items, OMIT if price is just normal!), cheap low-quality no-name junk, price increased vs DB with no deal, or poor rating (< 3.5). Omit anything below {cfg.min_ai_score}.
+- 1-4: Fake inflated "was" price (very common on Noon — be ruthless against fake 30–70% off when current selling price is just normal UAE street price!), ordinary retail price with no edge (for unbadged_value_check items, OMIT if price is just normal!), cheap low-quality no-name junk, price increased vs DB with no deal, or poor rating (< 3.5). Omit anything below {cfg.min_ai_score}.
 
 Trader Guidelines:
 1. Judge strictly on REAL Noon price (price_aed / price_after_noon_coupon_aed), NEVER bank/card promos.
-2. Beware of fake inflated original prices on Noon for unknown/generic brands, perfumes, and watches — only approve genuine value.
+2. Beware of fake inflated original prices (MSRP) on Noon — e.g. flagship phones showing 25-30% off launch MSRP when the current selling price is just normal Dubai market price. Only approve if current price beats real UAE street price!
 3. For "unbadged_value_check" items: ONLY approve (with tag="value_gem" or "resale_steal") if the absolute price is genuinely impressive for the brand, specs, capacity, wattage, or weight in the UAE market. Skip ordinary retail prices!
 4. Trust our DB snapshot signals strongly: negative price_change_vs_last_pct, positive vs_30d_median_pct / vs_365d_median_pct, or is_all_time_low=true prove a REAL drop.
 5. Prefer Noon Supermall, Noon Express (is_express=true), and well-rated authentic brands (rating >= 4.0). Mention condition in Arabic if Renewed/Refurbished.
@@ -2304,7 +2356,7 @@ def format_coupon_line(d: Deal, cfg: Config) -> str:
     esc = html.escape
     parts = []
     if d.coupon:
-        note = f"🎟️ عرض/كوبون نون: {esc(d.coupon)}"
+        note = f"🎟️ كوبون نون الإضافي: {esc(d.coupon)}"
         if d.coupon_savings_aed:
             note += f" (يوفّر AED {d.coupon_savings_aed:,.2f})"
         parts.append(note)
