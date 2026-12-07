@@ -8,18 +8,20 @@ Pipeline:
    across ALL 22 Noon UAE departments to catch sitewide price glitches.
 2. Dual extraction engine: intercepts Noon's internal Catalog JSON API + resilient DOM/__NEXT_DATA__
    fallback so scraping stays accurate even when Noon rotates CSS class hashes.
-3. Track personal Noon product URLs (NOON_WATCHLIST_URLS or noon_watchlist.txt) and alert immediately
+3. Anti-HTTP2/Akamai hardening: defaults to Firefox with HTTP/2 & HTTP/3 disabled (or real Chrome/Chromium),
+   native OS fingerprint (no Windows UA mismatch on Linux), plus optional authenticated proxy support.
+4. Track personal Noon product URLs (NOON_WATCHLIST_URLS or noon_watchlist.txt) and alert immediately
    on any price drop, price increase, or restock/out-of-stock change.
-4. Save price snapshots in SQLite (noon_deals.db) and compare against last-seen price, previous change,
+5. Save price snapshots in SQLite (noon_deals.db) and compare against last-seen price, previous change,
    30d/365d medians, and all-time DB min/max.
-5. Separate regular Noon coupons/discounts from Bank/Card offers (Mashreq Noon VIP, ENBD, ADCB, Tabby, etc.):
+6. Separate regular Noon coupons/discounts from Bank/Card offers (Mashreq Noon VIP, ENBD, ADCB, Tabby, etc.):
    - Primary price & savings = Real Noon price (after Noon discount / standard coupon ONLY).
    - Bank/Card discounts are calculated & displayed in a separate optional line.
-6. Hidden Value-Gem Lane: admits high-value / low-price branded or top-rated items even WITHOUT a discount badge.
-7. Price Glitch Radar fast-tracks extreme anomalies to /p/ product page verification (live price & stock)
+7. Hidden Value-Gem Lane: admits high-value / low-price branded or top-rated items even WITHOUT a discount badge.
+8. Price Glitch Radar fast-tracks extreme anomalies to /p/ product page verification (live price & stock)
    and sends immediate urgent alerts before regular deals.
-8. Gemini reviews candidates with a UAE Market Trader & Value-for-Money mindset (resale_steal / value_gem / deal).
-9. Two-tier Telegram alerts (Hot individual photo alerts + Clean Digest, strictly no repeats unless price drops).
+9. Gemini reviews candidates with a UAE Market Trader & Value-for-Money mindset (resale_steal / value_gem / deal).
+10. Two-tier Telegram alerts (Hot individual photo alerts + Clean Digest, strictly no repeats unless price drops).
 
 Usage:
     python noon_deals_hunter.py
@@ -40,7 +42,7 @@ import statistics
 import sys
 import time
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from google import genai
@@ -102,7 +104,10 @@ class Config:
     legacy_json: str = "sent_noon_deals.json"
     affiliate_code: str = ""          # optional Noon affiliate coupon code shown in alerts
     utm_query: str = ""               # optional UTM / referral query string (e.g. utm_source=...)
-    user_agent: str = ""
+    user_agent: str = ""              # leave empty to use native browser UA matching the OS
+    browser_engine: str = "firefox"   # firefox | chrome | chromium
+    disable_http2: bool = True        # avoids Akamai ERR_HTTP2_PROTOCOL_ERROR
+    proxy_url: str = ""               # optional: http://user:pass@host:port
     dry_run: bool = False
 
     @classmethod
@@ -178,6 +183,9 @@ class Config:
             affiliate_code=os.environ.get("NOON_AFFILIATE_CODE", "").strip(),
             utm_query=os.environ.get("NOON_UTM_QUERY", "").strip().lstrip("?"),
             user_agent=os.environ.get("USER_AGENT", "").strip(),
+            browser_engine=(os.environ.get("NOON_BROWSER") or "firefox").strip().lower(),
+            disable_http2=flag("NOON_DISABLE_HTTP2", True),
+            proxy_url=os.environ.get("NOON_PROXY", "").strip(),
             dry_run=dry,
         )
 
@@ -315,7 +323,12 @@ def build_targets(cfg: Config, store: "Store") -> list[Target]:
         targets.extend(rotated)
         if not cfg.dry_run:
             store.meta_set("catalog_cursor", (cursor + rot_n) % len(BROAD_CATALOG_POOL))
-        log.info("Noon Sitewide Radar rotating slice (%d/%d departments): %s", rot_n, len(BROAD_CATALOG_POOL), ", ".join(t.name for t in rotated))
+        log.info(
+            "Noon Sitewide Radar rotating slice (%d/%d departments): %s",
+            rot_n,
+            len(BROAD_CATALOG_POOL),
+            ", ".join(t.name for t in rotated),
+        )
 
     return targets
 
@@ -531,7 +544,6 @@ _COND_RE = re.compile(
     re.I,
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\ufeff\xa0]")
-_NOON_SELLER_RE = re.compile(r"\bnoon\b|نون|supermall|سوبرمول", re.I)
 
 
 def clean_text(s: str | None) -> str:
@@ -676,7 +688,6 @@ def parse_int(s: str | float | int | None) -> int | None:
         val = int(s)
         return val if val >= 0 else None
     cleaned = _CTRL_RE.sub(" ", str(s)).translate(_AR_DIGITS)
-    # Handle shorthand like 1.2K
     km = re.search(r"(\d+(?:\.\d+)?)\s*k\b", cleaned, re.I)
     if km:
         try:
@@ -934,7 +945,6 @@ def parse_api_hit(hit: dict, target: Target) -> Deal | None:
         return None
     title = title[:160]
 
-    # Noon API: `price` is base/list price, `sale_price` is current active price when discounted
     base_p = parse_price(hit.get("price"))
     sale_p = parse_price(hit.get("sale_price"))
     if sale_p and (not base_p or sale_p < base_p):
@@ -950,7 +960,6 @@ def parse_api_hit(hit: dict, target: Target) -> Deal | None:
     if discount is not None and not (1 <= discount <= 95):
         discount = None
 
-    # Express & Supermall flags
     flags = [str(f).lower() for f in (hit.get("flags") or []) if f]
     is_express = bool(
         hit.get("is_express")
@@ -961,7 +970,6 @@ def parse_api_hit(hit: dict, target: Target) -> Deal | None:
     )
     is_supermall = bool(hit.get("is_supermall") or "supermall" in flags)
 
-    # Rating & reviews
     pr = hit.get("product_rating") or {}
     if isinstance(pr, dict):
         rating = parse_rating(pr.get("value") or pr.get("rating"))
@@ -970,7 +978,6 @@ def parse_api_hit(hit: dict, target: Target) -> Deal | None:
         rating = parse_rating(hit.get("rating"))
         reviews = parse_int(hit.get("reviews_count"))
 
-    # Nudges / coupons / bank offers
     nudge_texts: list[str] = []
     for n in (hit.get("nudges") or []):
         if isinstance(n, dict) and n.get("text"):
@@ -1738,12 +1745,53 @@ BLOCK_TITLES = (
 )
 
 
-def default_user_agent(browser_version: str) -> str:
-    major = browser_version.split(".")[0]
-    return (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
-    )
+def parse_proxy(raw: str) -> dict | None:
+    if not raw:
+        return None
+    p = urlparse(raw)
+    if not p.scheme or not p.hostname:
+        return {"server": raw}
+    server = f"{p.scheme}://{p.hostname}" + (f":{p.port}" if p.port else "")
+    proxy_cfg: dict[str, str] = {"server": server}
+    if p.username:
+        proxy_cfg["username"] = unquote(p.username)
+    if p.password:
+        proxy_cfg["password"] = unquote(p.password)
+    return proxy_cfg
+
+
+def launch_browser(pw, cfg: Config):
+    proxy = parse_proxy(cfg.proxy_url)
+    engine = cfg.browser_engine
+
+    if engine == "firefox":
+        prefs: dict[str, object] = {}
+        if cfg.disable_http2:
+            prefs["network.http.http2.enabled"] = False
+            prefs["network.http.http3.enabled"] = False
+        kwargs: dict[str, object] = {
+            "headless": cfg.headless,
+            "firefox_user_prefs": prefs,
+        }
+        if proxy:
+            kwargs["proxy"] = proxy
+        log.info("Launching Firefox (headless=%s, disable_http2=%s, proxy=%s)", cfg.headless, cfg.disable_http2, bool(proxy))
+        return pw.firefox.launch(**kwargs)
+
+    args = [
+        "--disable-blink-features=AutomationControlled",
+        "--no-sandbox",
+    ]
+    if cfg.disable_http2:
+        args.append("--disable-http2")
+
+    kwargs = {"headless": cfg.headless, "args": args}
+    if proxy:
+        kwargs["proxy"] = proxy
+    if engine == "chrome":
+        kwargs["channel"] = "chrome"
+    log.info("Launching %s (headless=%s, disable_http2=%s, proxy=%s)", engine, cfg.headless, cfg.disable_http2, bool(proxy))
+    return pw.chromium.launch(**kwargs)
 
 
 def is_blocked(page) -> bool:
@@ -1844,7 +1892,6 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[Deal] |
                     if not api_hits:
                         raise ScrapeError("no product cards appeared")
 
-                # Scroll gently to trigger lazy-loaded product cards & images
                 for _ in range(4):
                     page.mouse.wheel(0, 1400)
                     page.wait_for_timeout(random.randint(450, 750))
@@ -1853,13 +1900,11 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[Deal] |
                 dom_rows = page.evaluate(JS_EXTRACT_NOON_DOM) or []
 
                 page_deals: dict[str, Deal] = {}
-                # 1. Prefer structured Catalog API + __NEXT_DATA__ hits
                 for hit in api_hits + next_hits:
                     d = parse_api_hit(hit, target)
                     if d and d.key not in page_deals:
                         page_deals[d.key] = d
 
-                # 2. Merge / supplement with DOM-extracted cards
                 for row in dom_rows:
                     if row.get("is_sponsored") and target.kind == "tracked_search":
                         continue
@@ -1889,7 +1934,14 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[Deal] |
                         new_added += 1
 
                 loaded = True
-                log.debug("%s page %d: %d API/Next hits, %d DOM cards -> %d new deals", target.name, page_num, len(api_hits) + len(next_hits), len(dom_rows), new_added)
+                log.debug(
+                    "%s page %d: %d API/Next hits, %d DOM cards -> %d new deals",
+                    target.name,
+                    page_num,
+                    len(api_hits) + len(next_hits),
+                    len(dom_rows),
+                    new_added,
+                )
                 break
             except Exception as e:
                 log.warning("%s page %d failed: %s", target.name, page_num, e)
@@ -2673,17 +2725,20 @@ def run(cfg: Config, debug: bool = False) -> int:
         store.prune(time.time(), price_days=cfg.hist_year_days, product_days=cfg.hist_year_days)
 
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(
-                headless=cfg.headless, args=["--disable-blink-features=AutomationControlled"]
-            )
+            browser = launch_browser(pw, cfg)
             try:
-                context = browser.new_context(
-                    user_agent=cfg.user_agent or default_user_agent(browser.version),
-                    viewport={"width": 1366, "height": 768},
-                    locale="en-AE",
-                    timezone_id="Asia/Dubai",
-                    extra_http_headers={"Accept-Language": "ar-AE,ar;q=0.9,en-AE;q=0.8,en;q=0.7"},
-                )
+                ctx_kwargs: dict[str, object] = {
+                    "viewport": {"width": 1366, "height": 768},
+                    "locale": "en-AE",
+                    "timezone_id": "Asia/Dubai",
+                    "extra_http_headers": {
+                        "Accept-Language": "ar-AE,ar;q=0.9,en-AE;q=0.8,en;q=0.7",
+                    },
+                }
+                if cfg.user_agent:
+                    ctx_kwargs["user_agent"] = cfg.user_agent
+
+                context = browser.new_context(**ctx_kwargs)
                 context.route(
                     "**/*",
                     lambda route: route.abort()
