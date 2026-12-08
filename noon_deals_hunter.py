@@ -8,8 +8,13 @@ Pipeline:
    across ALL 22 Noon UAE departments to catch sitewide price glitches.
 2. Dual extraction engine: intercepts Noon's internal Catalog JSON API + resilient DOM/__NEXT_DATA__
    fallback so scraping stays accurate even when Noon rotates CSS class hashes.
-3. Anti-HTTP2/Akamai hardening: defaults to Firefox with HTTP/2 & HTTP/3 disabled (or real Chrome/Chromium),
-   native OS fingerprint (no Windows UA mismatch on Linux), plus optional authenticated proxy support.
+3. Anti-Akamai / Anti-Block hardening:
+   - Auto browser fallback (Firefox -> Chrome -> Chromium) with HTTP/2 & HTTP/3 disabled.
+   - Smart Enrichment Mode (`glitch` default): avoids hammering 65 product pages per run; only visits
+     /p/ pages to live-verify Price Glitches (regular deals use Noon's rich Catalog API data directly).
+   - Fail-fast circuit breaker: stops early if the runner IP is blocked on the first N targets,
+     preserving catalog rotation cursor and avoiding repeated downtime spam until 2 consecutive failures.
+   - Optional authenticated proxy support (`NOON_PROXY`).
 4. Strict coupon validation: NEVER double-discounts regular Noon discount badges (e.g. 'خصم 30%').
    Only genuinely ADDITIONAL coupons/promo codes ('خصم إضافي' / 'Extra' / 'Use code') are subtracted.
 5. Track personal Noon product URLs (NOON_WATCHLIST_URLS or noon_watchlist.txt) and alert immediately
@@ -20,10 +25,8 @@ Pipeline:
    - Primary price & savings = Real Noon price (after Noon discount / verified EXTRA coupon ONLY).
    - Bank/Card discounts are calculated & displayed in a separate optional line.
 8. Hidden Value-Gem Lane: admits high-value / low-price branded or top-rated items even WITHOUT a discount badge.
-9. Price Glitch Radar fast-tracks extreme anomalies to /p/ product page verification (live price & stock)
-   and sends immediate urgent alerts before regular deals.
-10. Gemini reviews candidates with a UAE Market Trader & Value-for-Money mindset (resale_steal / value_gem / deal).
-11. Two-tier Telegram alerts (Hot individual photo alerts + Clean Digest, strictly no repeats unless price drops).
+9. Gemini reviews candidates with a UAE Market Trader & Value-for-Money mindset (resale_steal / value_gem / deal).
+10. Two-tier Telegram alerts (Hot individual photo alerts + Clean Digest, strictly no repeats unless price drops).
 
 Usage:
     python noon_deals_hunter.py
@@ -82,7 +85,7 @@ class Config:
     glitch_drop_pct: float = 45.0     # Price Glitch Radar: real DB plunge % vs last price / median
     glitch_explicit_pct: float = 65.0 # Price Glitch Radar: verified extreme explicit discount %
     max_glitch_alerts: int = 8        # cap urgent glitch alerts per run
-    catalog_rotate_count: int = 7     # rotating Noon UAE departments scanned per run (0 = disable, 22 = all every run)
+    catalog_rotate_count: int = 4     # rotating Noon UAE departments scanned per run (gentler on WAF; 22 = all)
     max_value_gems: int = 40          # dedicated quota for unbadged high-value/low-price gem candidates
     hist_min_samples: int = 3         # minimum samples before 30d/365d median is trusted
     hist_year_days: int = 365
@@ -91,23 +94,27 @@ class Config:
     min_ai_score: int = 5             # minimum score to show (5-6 go to Digest, 7+ go as Hot Alerts)
     hot_ai_score: int = 7             # threshold for immediate individual photo alerts
     send_digest: bool = True          # group 5-6 deals in one clean digest message
-    enrich_details: bool = True       # visit /p/ product page for top candidates & all potential glitches
-    max_enrich_items: int = 65        # cap product pages visited per run
-    custom_max_pages: int = 4         # how many numbered pages to crawl per custom tracked link
+    enrich_mode: str = "glitch"       # glitch (recommended: PDP check glitches only) | all | off
+    max_enrich_items: int = 25        # cap product pages visited per run
+    custom_max_pages: int = 3         # how many numbered pages to crawl per custom tracked link
     max_per_page: int = 100
-    max_deals_items: int = 400        # Deals / Clearance cap
+    max_deals_items: int = 300        # Deals / Clearance cap
     max_ai_items: int = 200
     ai_batch_size: int = 40
     max_alerts_per_run: int = 12      # max individual hot photo alerts per run
     max_digest_items: int = 25        # max good deals inside the digest per run
     page_retries: int = 2
+    fail_fast_threshold: int = 3      # stop early if first N consecutive targets fail with 0 deals (IP blocked)
+    health_alert_after_fails: int = 2 # only send Telegram downtime alert after N consecutive failed runs
+    min_target_delay: float = 2.0     # gentle pacing between targets to avoid Akamai burst blocks
+    max_target_delay: float = 4.2
     headless: bool = True
     db_path: str = "noon_deals.db"
     legacy_json: str = "sent_noon_deals.json"
     affiliate_code: str = ""          # optional Noon affiliate coupon code shown in alerts
-    utm_query: str = ""               # optional UTM / referral query string (e.g. utm_source=...)
+    utm_query: str = ""               # optional UTM / referral query string
     user_agent: str = ""              # leave empty to use native browser UA matching the OS
-    browser_engine: str = "firefox"   # firefox | chrome | chromium
+    browser_engine: str = "auto"      # auto (firefox -> chrome -> chromium) | firefox | chrome | chromium
     disable_http2: bool = True        # avoids Akamai ERR_HTTP2_PROTOCOL_ERROR
     proxy_url: str = ""               # optional: http://user:pass@host:port
     dry_run: bool = False
@@ -139,6 +146,15 @@ class Config:
             parts = [x.strip() for x in re.split(r"[\n,]+", raw or "") if x.strip()]
             return tuple(u for u in parts if u.startswith("http"))
 
+        # Resolve enrich_mode with backward compatibility for ENRICH_DETAILS
+        raw_mode = (os.environ.get("NOON_ENRICH_MODE") or os.environ.get("ENRICH_MODE") or "").strip().lower()
+        if raw_mode in ("glitch", "all", "off"):
+            enrich_mode = raw_mode
+        elif os.environ.get("ENRICH_DETAILS") is not None and os.environ.get("ENRICH_DETAILS", "").strip():
+            enrich_mode = "all" if flag("ENRICH_DETAILS", False) else "off"
+        else:
+            enrich_mode = "glitch"
+
         dry = dry_run or flag("DRY_RUN", False)
         express_only = flag("NOON_EXPRESS_ONLY", flag("EXPRESS_ONLY", False))
         raw_watch = os.environ.get("NOON_WATCHLIST_URLS") or os.environ.get("WATCHLIST_URLS") or ""
@@ -160,7 +176,7 @@ class Config:
             glitch_drop_pct=num("GLITCH_DROP_PCT", 45.0),
             glitch_explicit_pct=num("GLITCH_EXPLICIT_PCT", 65.0),
             max_glitch_alerts=num("MAX_GLITCH_ALERTS", 8, int),
-            catalog_rotate_count=num("CATALOG_ROTATE_COUNT", 7, int),
+            catalog_rotate_count=num("CATALOG_ROTATE_COUNT", 4, int),
             max_value_gems=num("MAX_VALUE_GEMS", 40, int),
             hist_min_samples=num("HIST_MIN_SAMPLES", 3, int),
             hist_year_days=num("HIST_YEAR_DAYS", 365, int),
@@ -169,23 +185,27 @@ class Config:
             min_ai_score=num("MIN_AI_SCORE", 5, int),
             hot_ai_score=num("HOT_AI_SCORE", 7, int),
             send_digest=flag("SEND_DIGEST", True),
-            enrich_details=flag("ENRICH_DETAILS", True),
-            max_enrich_items=num("MAX_ENRICH_ITEMS", 65, int),
-            custom_max_pages=num("CUSTOM_MAX_PAGES", 4, int),
+            enrich_mode=enrich_mode,
+            max_enrich_items=num("MAX_ENRICH_ITEMS", 25, int),
+            custom_max_pages=num("CUSTOM_MAX_PAGES", 3, int),
             max_per_page=num("MAX_PER_PAGE", 100, int),
-            max_deals_items=num("MAX_DEALS_ITEMS", 400, int),
+            max_deals_items=num("MAX_DEALS_ITEMS", 300, int),
             max_ai_items=num("MAX_AI_ITEMS", 200, int),
             ai_batch_size=num("AI_BATCH_SIZE", 40, int),
             max_alerts_per_run=num("MAX_ALERTS_PER_RUN", 12, int),
             max_digest_items=num("MAX_DIGEST_ITEMS", 25, int),
             page_retries=num("PAGE_RETRIES", 2, int),
+            fail_fast_threshold=num("FAIL_FAST_THRESHOLD", 3, int),
+            health_alert_after_fails=num("HEALTH_ALERT_AFTER_FAILS", 2, int),
+            min_target_delay=num("MIN_TARGET_DELAY", 2.0),
+            max_target_delay=num("MAX_TARGET_DELAY", 4.2),
             headless=os.environ.get("HEADLESS", "1").lower() not in ("0", "false", "no"),
             db_path=os.environ.get("NOON_DB_PATH") or os.environ.get("DB_PATH") or "noon_deals.db",
             legacy_json=os.environ.get("NOON_LEGACY_HISTORY_FILE") or "sent_noon_deals.json",
             affiliate_code=os.environ.get("NOON_AFFILIATE_CODE", "").strip(),
             utm_query=os.environ.get("NOON_UTM_QUERY", "").strip().lstrip("?"),
             user_agent=os.environ.get("USER_AGENT", "").strip(),
-            browser_engine=(os.environ.get("NOON_BROWSER") or "firefox").strip().lower(),
+            browser_engine=(os.environ.get("NOON_BROWSER") or "auto").strip().lower(),
             disable_http2=flag("NOON_DISABLE_HTTP2", True),
             proxy_url=os.environ.get("NOON_PROXY", "").strip(),
             dry_run=dry,
@@ -208,27 +228,27 @@ def _noon_url(path: str, **params) -> str:
     return url
 
 
-# Full Noon UAE department catalog pool (ALL major departments) for sitewide snapshot building & Price Glitch Radar
+# Full Noon UAE department catalog pool (ALL 22 major departments) for sitewide snapshot building & Price Glitch Radar
 BROAD_CATALOG_POOL = [
-    Target("مسح شامل — ألعاب الفيديو", _noon_url("electronics-and-mobiles/video-games/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — التلفزيونات والشاشات", _noon_url("electronics-and-mobiles/electronics/television-and-video/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — السماعات والصوتيات", _noon_url("electronics-and-mobiles/electronics/headphones/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — الساعات الذكية والإكسسوارات", _noon_url("electronics-and-mobiles/wearable-technology/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
+    Target("مسح شامل — ألعاب الفيديو", _noon_url("electronics-and-mobiles/video-games/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — التلفزيونات والشاشات", _noon_url("electronics-and-mobiles/electronics/television-and-video/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — السماعات والصوتيات", _noon_url("electronics-and-mobiles/electronics/headphones/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — الساعات الذكية والإكسسوارات", _noon_url("electronics-and-mobiles/wearable-technology/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
     Target("مسح شامل — الكاميرات والتصوير", _noon_url("electronics-and-mobiles/electronics/camera-and-photo/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
-    Target("مسح شامل — الأجهزة المنزلية الكبيرة والصغيرة", _noon_url("home-and-kitchen/appliances/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — الأثاث والديكور", _noon_url("home-and-kitchen/furniture/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — أدوات المطبخ والقهوة", _noon_url("home-and-kitchen/kitchen-and-dining/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — الجمال والعناية الشخصية", _noon_url("beauty-and-health/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — العطور الأصلية", _noon_url("beauty-and-health/beauty/fragrance/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — الصحة والتغذية والمكملات", _noon_url("health-and-nutrition/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — أزياء رجالي", _noon_url("fashion/men-31225/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — أزياء نسائي", _noon_url("fashion/women-31229/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
+    Target("مسح شامل — الأجهزة المنزلية الكبيرة والصغيرة", _noon_url("home-and-kitchen/appliances/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — الأثاث والديكور", _noon_url("home-and-kitchen/furniture/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — أدوات المطبخ والقهوة", _noon_url("home-and-kitchen/kitchen-and-dining/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — الجمال والعناية الشخصية", _noon_url("beauty-and-health/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — العطور الأصلية", _noon_url("beauty-and-health/beauty/fragrance/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — الصحة والتغذية والمكملات", _noon_url("health-and-nutrition/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — أزياء رجالي", _noon_url("fashion/men-31225/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — أزياء نسائي", _noon_url("fashion/women-31229/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
     Target("مسح شامل — الساعات والنظارات", _noon_url("fashion/", **{"q": "ساعة نظارة", "sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
-    Target("مسح شامل — مستلزمات الأطفال والرضّع", _noon_url("baby/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — الألعاب والهدايا", _noon_url("toys-and-games/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — الرياضة واللياقة", _noon_url("sports-and-outdoors/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — مستلزمات السيارات", _noon_url("automotive/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
-    Target("مسح شامل — العدد والأدوات وتحسين المنزل", _noon_url("tools-and-home-improvement/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 2),
+    Target("مسح شامل — مستلزمات الأطفال والرضّع", _noon_url("baby/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — الألعاب والهدايا", _noon_url("toys-and-games/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — الرياضة واللياقة", _noon_url("sports-and-outdoors/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — مستلزمات السيارات", _noon_url("automotive/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
+    Target("مسح شامل — العدد والأدوات وتحسين المنزل", _noon_url("tools-and-home-improvement/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
     Target("مسح شامل — المكتب والقرطاسية", _noon_url("office-supplies-and-stationery/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
     Target("مسح شامل — مستلزمات الحيوانات الأليفة", _noon_url("pet-supplies/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
     Target("مسح شامل — الكتب والروايات", _noon_url("books/", **{"sort[by]": "popularity", "sort[dir]": "desc"}), "catalog_radar", 1),
@@ -254,21 +274,19 @@ def parse_custom_tracked_targets(raw: str, max_pages: int) -> list[Target]:
     return out
 
 
-def build_targets(cfg: Config, store: "Store") -> list[Target]:
-    """Core priority Noon UAE targets + optional custom tracked searches + rotating sweep across all 22 departments."""
+def build_targets(cfg: Config, store: "Store") -> tuple[list[Target], int | None]:
+    """Build targets + return next_cursor (saved ONLY if the scrape succeeds so no departments are skipped)."""
     cp = max(1, cfg.custom_max_pages)
     targets: list[Target] = []
 
-    # --- Optional Custom Tracked Searches from NOON_TRACKED_URLS ---
     targets.extend(parse_custom_tracked_targets(cfg.tracked_urls_raw, cp))
 
-    # --- Core Priority Noon UAE Sections (Scanned Every Run) ---
     targets.extend([
         Target(
             "عروض نون اليومية (Deals)",
             _noon_url("deals/"),
             "deals",
-            max_pages=3,
+            max_pages=2,
         ),
         Target(
             "تخفيضات وتصفية نون (Clearance)",
@@ -280,7 +298,7 @@ def build_targets(cfg: Config, store: "Store") -> list[Target]:
             "أقوى خصومات إكسبريس (Express)",
             _noon_url("search/", **{"f[is_fbn]": "1", "sort[by]": "discount", "sort[dir]": "desc"}),
             "express",
-            max_pages=3,
+            max_pages=2,
         ),
         Target(
             "الأكثر مبيعاً — موبايلات وتابلت",
@@ -298,23 +316,23 @@ def build_targets(cfg: Config, store: "Store") -> list[Target]:
             "الأكثر مبيعاً — لابتوب وكمبيوتر",
             _noon_url("electronics-and-mobiles/computers-and-accessories/", **{"sort[by]": "popularity", "sort[dir]": "desc"}),
             "bestsellers",
-            max_pages=2,
+            max_pages=1,
         ),
         Target(
             "الأكثر مبيعاً — المنزل والمطبخ",
             _noon_url("home-and-kitchen/", **{"sort[by]": "popularity", "sort[dir]": "desc"}),
             "bestsellers",
-            max_pages=2,
+            max_pages=1,
         ),
         Target(
             "الأكثر مبيعاً — سوبرماركت وبقالة",
             _noon_url("grocery-store/", **{"sort[by]": "popularity", "sort[dir]": "desc"}),
             "bestsellers",
-            max_pages=2,
+            max_pages=1,
         ),
     ])
 
-    # --- Rotating Full-Catalog Sweep Across All Remaining Noon UAE Departments ---
+    next_cursor: int | None = None
     rot_n = max(0, min(cfg.catalog_rotate_count, len(BROAD_CATALOG_POOL)))
     if rot_n > 0:
         try:
@@ -323,8 +341,7 @@ def build_targets(cfg: Config, store: "Store") -> list[Target]:
             cursor = 0
         rotated = [BROAD_CATALOG_POOL[(cursor + i) % len(BROAD_CATALOG_POOL)] for i in range(rot_n)]
         targets.extend(rotated)
-        if not cfg.dry_run:
-            store.meta_set("catalog_cursor", (cursor + rot_n) % len(BROAD_CATALOG_POOL))
+        next_cursor = (cursor + rot_n) % len(BROAD_CATALOG_POOL)
         log.info(
             "Noon Sitewide Radar rotating slice (%d/%d departments): %s",
             rot_n,
@@ -332,7 +349,7 @@ def build_targets(cfg: Config, store: "Store") -> list[Target]:
             ", ".join(t.name for t in rotated),
         )
 
-    return targets
+    return targets, next_cursor
 
 
 @dataclass
@@ -1558,7 +1575,7 @@ def candidate_priority(d: Deal) -> float:
 
 
 # --------------------------------------------------------------------------- #
-# Noon UAE Scraping Engine (API Intercept + __NEXT_DATA__ + Resilient DOM)
+# Noon UAE Scraping Engine (Auto Browser Fallback + API + __NEXT_DATA__ + DOM)
 # --------------------------------------------------------------------------- #
 NOON_CARD_SELECTOR = (
     'div[data-qa="plp-product-box"], '
@@ -1608,7 +1625,6 @@ JS_EXTRACT_NOON_DOM = r"""
       card.querySelector('.oldPrice, [class*="oldPrice"], del, s');
     const ratingEl =
       card.querySelector('[class*="rating"], [data-qa*="rating"]');
-    // Only grab genuine coupon/voucher elements — NEVER regular [class*="discount"] badges!
     const promoEl =
       card.querySelector('[class*="coupon"], [class*="voucher"], [class*="promoCode"]');
     const img = card.querySelector('img');
@@ -1795,6 +1811,7 @@ BLOCK_TITLES = (
     "access denied", "attention required", "just a moment",
     "robot check", "captcha", "verify you are human", "page not found", "404",
 )
+SOFT_CHALLENGE_TITLES = ("just a moment", "checking your browser", "attention required")
 
 
 def parse_proxy(raw: str) -> dict | None:
@@ -1812,9 +1829,8 @@ def parse_proxy(raw: str) -> dict | None:
     return proxy_cfg
 
 
-def launch_browser(pw, cfg: Config):
+def launch_browser(pw, engine: str, cfg: Config):
     proxy = parse_proxy(cfg.proxy_url)
-    engine = cfg.browser_engine
 
     if engine == "firefox":
         prefs: dict[str, object] = {}
@@ -1833,6 +1849,7 @@ def launch_browser(pw, cfg: Config):
     args = [
         "--disable-blink-features=AutomationControlled",
         "--no-sandbox",
+        "--disable-dev-shm-usage",
     ]
     if cfg.disable_http2:
         args.append("--disable-http2")
@@ -1856,6 +1873,82 @@ def is_blocked(page) -> bool:
         return False
     except Exception:
         return False
+
+
+def wait_if_soft_challenge(page) -> bool:
+    """Give a JS/Akamai interstitial a brief chance to clear before declaring a block."""
+    try:
+        title = (page.title() or "").lower()
+        if not title or any(t in title for t in SOFT_CHALLENGE_TITLES):
+            page.wait_for_timeout(4500)
+        return is_blocked(page)
+    except Exception:
+        return True
+
+
+def open_working_session(pw, cfg: Config):
+    """Try configured browser engine (or auto fallback: firefox -> chrome -> chromium) and verify warm-up."""
+    engines = ["firefox", "chrome", "chromium"] if cfg.browser_engine == "auto" else [cfg.browser_engine]
+    last_err = ""
+
+    for idx, engine in enumerate(engines):
+        browser = None
+        try:
+            browser = launch_browser(pw, engine, cfg)
+        except Exception as e:
+            last_err = f"{engine} launch failed: {e}"
+            log.warning("%s", last_err)
+            continue
+
+        try:
+            ctx_kwargs: dict[str, object] = {
+                "viewport": {"width": 1366, "height": 768},
+                "locale": "en-AE",
+                "timezone_id": "Asia/Dubai",
+                "extra_http_headers": {
+                    "Accept-Language": "ar-AE,ar;q=0.9,en-AE;q=0.8,en;q=0.7",
+                },
+            }
+            if cfg.user_agent:
+                ctx_kwargs["user_agent"] = cfg.user_agent
+
+            context = browser.new_context(**ctx_kwargs)
+            context.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in ("font", "media")
+                else route.continue_(),
+            )
+            page = context.new_page()
+            page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+
+            resp = page.goto(f"{BASE_URL}{LOCALE_PREFIX}/", timeout=35_000, wait_until="domcontentloaded")
+            page.wait_for_timeout(random.randint(2000, 3200))
+            status = resp.status if resp is not None else 0
+
+            if status >= 400 or wait_if_soft_challenge(page):
+                last_err = f"{engine} warm-up blocked (HTTP {status}, title={page.title()!r})"
+                log.warning("%s", last_err)
+                if idx < len(engines) - 1:
+                    browser.close()
+                    time.sleep(2.0)
+                    continue
+                # Last engine available: return it anyway so target loop/health logic can record accurately
+                return browser, context, page, engine, False
+
+            log.info("Noon warm-up succeeded with %s (HTTP %s)", engine, status)
+            return browser, context, page, engine, True
+        except Exception as e:
+            last_err = f"{engine} warm-up error: {e}"
+            log.warning("%s", last_err)
+            try:
+                browser.close()
+            except Exception:
+                pass
+            if idx < len(engines) - 1:
+                time.sleep(2.0)
+
+    raise ScrapeError(f"All browser engines failed to initialize: {last_err}")
 
 
 def with_page_param(url: str, page_num: int) -> str:
@@ -1935,7 +2028,7 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[Deal] |
                 resp = page.goto(page_url, timeout=45_000, wait_until="domcontentloaded")
                 if resp is not None and resp.status >= 400:
                     raise ScrapeError(f"HTTP {resp.status}")
-                if is_blocked(page):
+                if wait_if_soft_challenge(page):
                     raise ScrapeError(f"blocked / challenge (title={page.title()!r})")
 
                 try:
@@ -1979,21 +2072,11 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[Deal] |
                 if not page_deals:
                     raise ScrapeError("0 usable products extracted")
 
-                new_added = 0
                 for k, d in page_deals.items():
                     if k not in collected:
                         collected[k] = d
-                        new_added += 1
 
                 loaded = True
-                log.debug(
-                    "%s page %d: %d API/Next hits, %d DOM cards -> %d new deals",
-                    target.name,
-                    page_num,
-                    len(api_hits) + len(next_hits),
-                    len(dom_rows),
-                    new_added,
-                )
                 break
             except Exception as e:
                 log.warning("%s page %d failed: %s", target.name, page_num, e)
@@ -2012,7 +2095,7 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[Deal] |
         if limit > 0 and len(collected) >= limit:
             break
         if page_num < target.max_pages:
-            time.sleep(random.uniform(1.2, 2.5))
+            time.sleep(random.uniform(1.6, 3.0))
 
     result = list(collected.values())
     if limit > 0:
@@ -2058,7 +2141,7 @@ def fetch_watchlist_items(context, urls: list[str], cfg: Config, debug: bool) ->
                     resp = page.goto(url, timeout=30_000, wait_until="domcontentloaded")
                     if resp is not None and resp.status >= 400:
                         raise ScrapeError(f"HTTP {resp.status}")
-                    if is_blocked(page):
+                    if wait_if_soft_challenge(page):
                         raise ScrapeError("blocked / challenge")
                     page.wait_for_timeout(1200)
                     info = page.evaluate(JS_EXTRACT_NOON_PDP)
@@ -2084,17 +2167,27 @@ def fetch_watchlist_items(context, urls: list[str], cfg: Config, debug: bool) ->
                     log.warning("Watchlist item %s failed (attempt %d): %s", sku, attempt, e)
                     if attempt < cfg.page_retries:
                         time.sleep(random.uniform(2, 4))
-            time.sleep(random.uniform(0.8, 1.5))
+            time.sleep(random.uniform(1.2, 2.2))
     finally:
         page.close()
     return items
 
 
 def enrich_candidates(context, candidates: list[Deal], snapshots: dict[str, dict], cfg: Config) -> None:
-    to_enrich = candidates[: cfg.max_enrich_items]
+    if cfg.enrich_mode == "off":
+        return
+    if cfg.enrich_mode == "glitch":
+        to_enrich = [d for d in candidates if d.is_potential_glitch][: cfg.max_enrich_items]
+    else:
+        to_enrich = candidates[: cfg.max_enrich_items]
+
     if not to_enrich:
         return
-    log.info("Enriching %d top candidates/glitches on Noon product pages...", len(to_enrich))
+    log.info(
+        "Enriching %d items on Noon product pages (mode=%s)...",
+        len(to_enrich),
+        cfg.enrich_mode,
+    )
     page = context.new_page()
     page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
     page.route(
@@ -2110,7 +2203,7 @@ def enrich_candidates(context, candidates: list[Deal], snapshots: dict[str, dict
                 resp = page.goto(d.url, timeout=25_000, wait_until="domcontentloaded")
                 if resp is not None and resp.status >= 400:
                     continue
-                if is_blocked(page):
+                if wait_if_soft_challenge(page):
                     log.warning("Hit challenge during Noon PDP enrichment; stopping enrichment gracefully.")
                     break
                 page.wait_for_timeout(900)
@@ -2176,7 +2269,7 @@ def enrich_candidates(context, candidates: list[Deal], snapshots: dict[str, dict
                     recompute_savings(d)
 
                 enriched_count += 1
-                time.sleep(random.uniform(0.7, 1.3))
+                time.sleep(random.uniform(1.0, 2.0))
             except Exception as e:
                 log.debug("Enrich skipped for %s: %s", d.key, e)
     finally:
@@ -2748,21 +2841,36 @@ def process_watchlist(
 # --------------------------------------------------------------------------- #
 # Orchestration
 # --------------------------------------------------------------------------- #
-def health_alert(cfg: Config, store: Store, tg: Telegram, failed: list[str], now: float) -> None:
+def health_alert(
+    cfg: Config, store: Store, tg: Telegram, failed: list[str], consecutive_fails: int, now: float
+) -> None:
+    if consecutive_fails < cfg.health_alert_after_fails:
+        log.warning(
+            "Suppressing Telegram downtime alert (%d/%d consecutive failed runs).",
+            consecutive_fails,
+            cfg.health_alert_after_fails,
+        )
+        return
     last = float(store.meta_get("last_health_alert") or 0)
     if now - last < 12 * 3600:
         return
-    text = "⚠️ <b>صائد عروض نون متوقف</b>\nفشل جلب كل الصفحات (غالباً حظر أو تحدي حماية):\n" + "\n".join(
-        f"• {html.escape(n)}" for n in failed
+    shown = failed[:8]
+    extra = f"\n… و {len(failed) - len(shown)} أقسام أخرى" if len(failed) > len(shown) else ""
+    text = (
+        f"⚠️ <b>صائد عروض نون متوقف ({consecutive_fails} محاولات متتالية)</b>\n"
+        "فشل جلب الصفحات (غالباً حظر مؤقت من Akamai على IP السيرفر):\n"
+        + "\n".join(f"• {html.escape(n)}" for n in shown)
+        + extra
     )
     if tg.send_text(text):
         store.meta_set("last_health_alert", now)
+        store.commit()
 
 
 def run(cfg: Config, debug: bool = False) -> int:
     store = Store(cfg.db_path)
     tg = Telegram(cfg)
-    targets = build_targets(cfg, store)
+    targets, next_cursor = build_targets(cfg, store)
     watch_urls = load_watchlist_urls(cfg)
     deals: list[Deal] = []
     watchlist_items: list[WatchItem] = []
@@ -2777,43 +2885,28 @@ def run(cfg: Config, debug: bool = False) -> int:
         store.prune(time.time(), price_days=cfg.hist_year_days, product_days=cfg.hist_year_days)
 
         with sync_playwright() as pw:
-            browser = launch_browser(pw, cfg)
+            browser, context, page, active_engine, warmed_up = open_working_session(pw, cfg)
             try:
-                ctx_kwargs: dict[str, object] = {
-                    "viewport": {"width": 1366, "height": 768},
-                    "locale": "en-AE",
-                    "timezone_id": "Asia/Dubai",
-                    "extra_http_headers": {
-                        "Accept-Language": "ar-AE,ar;q=0.9,en-AE;q=0.8,en;q=0.7",
-                    },
-                }
-                if cfg.user_agent:
-                    ctx_kwargs["user_agent"] = cfg.user_agent
-
-                context = browser.new_context(**ctx_kwargs)
-                context.route(
-                    "**/*",
-                    lambda route: route.abort()
-                    if route.request.resource_type in ("font", "media")
-                    else route.continue_(),
-                )
-                page = context.new_page()
-                page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-
-                try:
-                    page.goto(f"{BASE_URL}{LOCALE_PREFIX}/", timeout=35_000, wait_until="domcontentloaded")
-                    page.wait_for_timeout(random.randint(2000, 3500))
-                except Exception as e:
-                    log.warning("Noon warm-up visit failed: %s", e)
+                log.info("Active browser engine: %s (warmed_up=%s, enrich_mode=%s)", active_engine, warmed_up, cfg.enrich_mode)
 
                 seen: set[str] = set()
+                consecutive_target_fails = 0
                 for i, target in enumerate(targets):
                     if i:
-                        time.sleep(random.uniform(1.3, 2.8))
+                        time.sleep(random.uniform(cfg.min_target_delay, cfg.max_target_delay))
                     found = fetch_target(page, target, cfg, debug)
                     if found is None:
                         failed.append(target.name)
+                        consecutive_target_fails += 1
+                        if not deals and consecutive_target_fails >= cfg.fail_fast_threshold:
+                            log.error(
+                                "Fail-fast triggered: first %d targets failed with 0 products (likely IP block). Stopping early.",
+                                consecutive_target_fails,
+                            )
+                            break
                         continue
+
+                    consecutive_target_fails = 0
                     added = 0
                     for d in found:
                         if d.key in seen:
@@ -2823,11 +2916,18 @@ def run(cfg: Config, debug: bool = False) -> int:
                         added += 1
                     log.info("%s: %d unique products added", target.name, added)
 
-                if watch_urls:
+                if watch_urls and (deals or warmed_up):
                     time.sleep(random.uniform(1.5, 2.5))
                     watchlist_items = fetch_watchlist_items(context, watch_urls, cfg, debug)
 
                 now = time.time()
+
+                # Only advance catalog rotation cursor & reset failure counter if we actually scraped data
+                if deals and not cfg.dry_run:
+                    if next_cursor is not None:
+                        store.meta_set("catalog_cursor", next_cursor)
+                    store.meta_set("consecutive_failures", 0)
+                    store.commit()
 
                 skip_no_price = skip_filter = skip_db_lock = potential_glitches = 0
                 for d in deals:
@@ -2880,7 +2980,7 @@ def run(cfg: Config, debug: bool = False) -> int:
                     skip_db_lock,
                 )
 
-                if cfg.enrich_details and candidates:
+                if cfg.enrich_mode != "off" and candidates:
                     enrich_candidates(context, candidates, snapshots, cfg)
                     candidates = [d for d in candidates if d.in_stock is not False]
                     if cfg.express_only:
@@ -2899,8 +2999,12 @@ def run(cfg: Config, debug: bool = False) -> int:
 
         if not deals and not watchlist_items:
             if failed:
-                log.error("All Noon pages failed (blocked?): %s", failed)
-                health_alert(cfg, store, tg, failed, now)
+                prev_fails = int(store.meta_get("consecutive_failures") or 0) + 1
+                if not cfg.dry_run:
+                    store.meta_set("consecutive_failures", prev_fails)
+                    store.commit()
+                log.error("All Noon pages failed (consecutive_failures=%d): %s", prev_fails, failed)
+                health_alert(cfg, store, tg, failed, prev_fails, now)
                 return 2
             log.info("No Noon products found.")
             return 0
