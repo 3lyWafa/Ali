@@ -15,7 +15,7 @@ concurrency:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -28,22 +28,25 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
           python -m pip install --upgrade pip
           pip install playwright requests pydantic google-genai
-          playwright install firefox
-          playwright install-deps firefox
 
       - name: Run Noon Deals Hunter
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NOON_PROXY: ${{ secrets.NOON_PROXY }}
           NOON_DB_PATH: noon_deals.db
-          NOON_BROWSER: firefox
-          NOON_DISABLE_HTTP2: "true"
+          HEADLESS: "0"
+          NOON_BROWSER: chrome
+          NOON_DISABLE_HTTP2: "false"
+          NOON_ENRICH_MODE: glitch
           NOON_EXPRESS_ONLY: "false"
-          CATALOG_ROTATE_COUNT: "7"
-        run: python noon_deals_hunter.py
+          CATALOG_ROTATE_COUNT: "4"
+          HEALTH_ALERT_AFTER_FAILS: "2"
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" python noon_deals_hunter.py
 
       - name: Commit updated Noon DB
         if: always()
