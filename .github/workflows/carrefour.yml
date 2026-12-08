@@ -1,0 +1,138 @@
+name: Carrefour UAE Deals Hunter
+
+on:
+  workflow_dispatch:
+    inputs:
+      modes:
+        description: "الأنظمة المطلوب فحصها (مثال: scheduled,now,rapid,bulk)"
+        required: false
+        default: "scheduled,now,rapid,bulk"
+        type: string
+      categories_per_mode:
+        description: "عدد الأقسام لكل نظام في التشغيلة (0 = مسح شامل لكل الأقسام)"
+        required: false
+        default: "10"
+        type: string
+      dry_run:
+        description: "تجربة بدون إرسال لتليجرام أو تعديل قاعدة البيانات"
+        required: false
+        default: false
+        type: boolean
+      debug:
+        description: "حفظ صور و HTML للأخطاء في Artifacts"
+        required: false
+        default: false
+        type: boolean
+
+  schedule:
+    # كل ساعتين تلقائياً (وتقدر تشغّله بوقت أدق عبر cron-job.org باستخدام workflow_dispatch)
+    - cron: "15 */2 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: carrefour-hunter
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright google-genai pydantic requests
+
+      - name: Cache Playwright Chromium
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('carrefour_deals_hunter.py') }}
+          restore-keys: |
+            playwright-chromium-${{ runner.os }}-
+
+      - name: Install Chromium browser
+        run: |
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run Carrefour UAE Deals Hunter
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # اختياري: لو حبيت تثبّت عنوان التوصيل (خصوصاً لـ NOW و Rapid)
+          CARREFOUR_COOKIES: ${{ secrets.CARREFOUR_COOKIES }}
+          # اختياري: روابط منتجات محددة للمتابعة المباشرة مفصولة بفاصلة
+          WATCHLIST_URLS: ${{ vars.CARREFOUR_WATCHLIST_URLS }}
+          # اختياري: لو حبيت تغيّر موديل جيميني بدون تعديل الكود
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          MODES: ${{ inputs.modes || 'scheduled,now,rapid,bulk' }}
+          CATEGORIES_PER_MODE: ${{ inputs.categories_per_mode || '10' }}
+          MAX_PAGES_PER_CATEGORY: "3"
+          MAX_PAGES_PER_OFFER: "5"
+          CARREFOUR_ONLY: "false"
+          DISABLE_HTTP2: "true"
+          DB_PATH: "carrefour_deals.db"
+          HEADLESS: "1"
+        run: |
+          ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          if [ "${{ inputs.debug }}" = "true" ]; then
+            ARGS="$ARGS --debug"
+          fi
+          python carrefour_deals_hunter.py $ARGS
+
+      - name: Upload debug screenshots & HTML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: carrefour-debug-${{ github.run_id }}
+          path: debug/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Save carrefour_deals.db back to repo
+        if: always() && inputs.dry_run != true
+        run: |
+          if [ ! -f carrefour_deals.db ]; then
+            echo "No carrefour_deals.db found, skipping commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add carrefour_deals.db
+          if git diff --cached --quiet; then
+            echo "No changes in carrefour_deals.db."
+            exit 0
+          fi
+
+          git commit -m "chore(carrefour): update carrefour_deals.db [skip ci]"
+
+          # محاولة الدفع مع rebase لتفادي أي تعارض لو في صياد تاني شغال في نفس الريبو
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin "${{ github.ref_name }}" && \
+            git push origin HEAD:"${{ github.ref_name }}" && \
+            exit 0
+            echo "Push conflict detected, retrying ($i/3)..."
+            sleep 4
+          done
+          exit 1
