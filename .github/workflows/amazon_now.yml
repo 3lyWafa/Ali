@@ -1,63 +1,28 @@
-name: Amazon Now Deal Hunter
-
-on:
-  workflow_dispatch:
-  schedule:
-    - cron: '10,40 * * * *'
-
-permissions:
-  contents: write
-
-concurrency:
-  group: amazon-now-hunter
-  cancel-in-progress: false
-
-jobs:
-  hunt-now:
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: |
-          pip install playwright google-genai pydantic requests
-          playwright install chromium
-
-      - name: Run Amazon Now Hunter
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          AMAZON_COOKIES_JSON: ${{ secrets.AMAZON_COOKIES_JSON }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
-          NOW_URLS: ${{ vars.NOW_URLS }}
-          NOW_MIN_DISCOUNT: ${{ vars.NOW_MIN_DISCOUNT }}
-          NOW_INSTANT_DROP_PCT: ${{ vars.NOW_INSTANT_DROP_PCT }}
-          NOW_MIN_PRICE_AED: ${{ vars.NOW_MIN_PRICE_AED }}
-          NOW_MIN_AI_SCORE: ${{ vars.NOW_MIN_AI_SCORE }}
-          NOW_HOT_AI_SCORE: ${{ vars.NOW_HOT_AI_SCORE }}
-          NOW_SEND_DIGEST: ${{ vars.NOW_SEND_DIGEST }}
-          NOW_ENRICH_DETAILS: ${{ vars.NOW_ENRICH_DETAILS }}
-          NOW_MAX_ENRICH_ITEMS: ${{ vars.NOW_MAX_ENRICH_ITEMS }}
-          NOW_MAX_ITEMS: ${{ vars.NOW_MAX_ITEMS }}
-        run: python amazon_now_hunter.py
-
       - name: Save updated deals_now.db
         if: always()
         run: |
+          if [ ! -f deals_now.db ]; then
+            echo "deals_now.db not found, skipping."
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          if [ -f deals_now.db ] && [ -n "$(git status --porcelain deals_now.db)" ]; then
+          cp deals_now.db /tmp/deals_now.db
+          for i in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            cp /tmp/deals_now.db deals_now.db
+            if [ -z "$(git status --porcelain deals_now.db)" ]; then
+              echo "No changes in deals_now.db"
+              exit 0
+            fi
             git add -f deals_now.db
             git commit -m "Update deals_now.db [skip ci]"
-            git pull --rebase origin main || git rebase --abort
-            git push
-          fi
+            if git push origin HEAD:main; then
+              echo "Saved deals_now.db successfully."
+              exit 0
+            fi
+            echo "Push conflict (attempt $i), retrying..."
+            sleep $((i * 2))
+          done
+          exit 1
