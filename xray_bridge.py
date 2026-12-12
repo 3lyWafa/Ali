@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""
+Converts VLESS / TROJAN URIs into a local SOCKS5 proxy (127.0.0.1:10808) via Xray-core
+and automatically finds the first node that can reach Carrefour UAE.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from urllib.parse import parse_qs, unquote, urlparse
+
+import requests
+
+SOCKS_PORT = 10808
+TEST_URL = "https://www.carrefouruae.com/mafuae/en/"
+
+
+def parse_uri(uri: str) -> dict | None:
+    uri = uri.strip()
+    if not (uri.startswith("vless://") or uri.startswith("trojan://")):
+        return None
+    u = urlparse(uri)
+    qs = {k: v[0] for k, v in parse_qs(u.query).items()}
+    scheme = u.scheme
+    user_id = unquote(u.username or "")
+    host = u.hostname
+    port = u.port or 443
+    if not host or not user_id:
+        return None
+
+    net = qs.get("type", "tcp")
+    if net == "raw":
+        net = "tcp"
+    security = qs.get("security", "none")
+    sni = qs.get("sni") or qs.get("host") or host
+    fp = qs.get("fp", "chrome")
+    if fp == "unsafe":
+        fp = "chrome"
+
+    stream: dict = {"network": net, "security": security}
+
+    if security == "tls":
+        alpn = [a.strip() for a in qs.get("alpn", "").split(",") if a.strip()]
+        tls_cfg: dict = {"serverName": sni, "fingerprint": fp, "allowInsecure": True}
+        if alpn:
+            tls_cfg["alpn"] = alpn
+        stream["tlsSettings"] = tls_cfg
+    elif security == "reality":
+        pbk = qs.get("pbk", "")
+        if not pbk:
+            return None
+        stream["realitySettings"] = {
+            "serverName": sni,
+            "fingerprint": fp,
+            "publicKey": pbk,
+            "shortId": qs.get("sid", ""),
+            "spiderX": qs.get("spx", "/"),
+        }
+
+    if net == "ws":
+        ws_host = qs.get("host") or sni
+        path = unquote(qs.get("path", "/"))
+        stream["wsSettings"] = {"path": path, "headers": {"Host": ws_host}}
+    elif net == "grpc":
+        stream["grpcSettings"] = {
+            "serviceName": unquote(qs.get("serviceName", "")),
+            "multiMode": qs.get("mode") == "multi",
+        }
+    elif net in ("xhttp", "splithttp"):
+        stream["network"] = "xhttp"
+        stream["xhttpSettings"] = {
+            "path": unquote(qs.get("path", "/")),
+            "host": qs.get("host") or sni,
+            "mode": qs.get("mode", "auto"),
+        }
+
+    if scheme == "vless":
+        user_obj: dict = {"id": user_id, "encryption": qs.get("encryption", "none")}
+        if qs.get("flow") and net == "tcp":
+            user_obj["flow"] = qs["flow"]
+        outbound = {
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": host, "port": port, "users": [user_obj]}]},
+            "streamSettings": stream,
+        }
+    else:  # trojan
+        outbound = {
+            "protocol": "trojan",
+            "settings": {"servers": [{"address": host, "port": port, "password": user_id}]},
+            "streamSettings": stream,
+        }
+
+    label = unquote(u.fragment or f"{host}:{port}")
+    return {"label": label, "outbound": outbound}
+
+
+def build_xray_config(outbound: dict) -> dict:
+    return {
+        "log": {"loglevel": "error"},
+        "inbounds": [
+            {
+                "listen": "127.0.0.1",
+                "port": SOCKS_PORT,
+                "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": True},
+            }
+        ],
+        "outbounds": [outbound, {"protocol": "freedom", "tag": "direct"}],
+    }
+
+
+def main() -> int:
+    raw_links = os.environ.get("XRAY_LINKS", "")
+    lines = [l.strip() for l in raw_links.splitlines() if l.strip()]
+    parsed = [p for l in lines if (p := parse_uri(l)) is not None]
+    if not parsed:
+        print("No valid VLESS/Trojan links found in XRAY_LINKS.", file=sys.stderr)
+        return 1
+
+    # Prioritize Emirates nodes first, then Reality nodes
+    parsed.sort(
+        key=lambda x: (
+            0 if "emirates" in x["label"].lower() or "🇦🇪" in x["label"] else 1,
+            0 if x["outbound"]["streamSettings"].get("security") == "reality" else 1,
+        )
+    )
+
+    proxies = {
+        "http": f"socks5h://127.0.0.1:{SOCKS_PORT}",
+        "https": f"socks5h://127.0.0.1:{SOCKS_PORT}",
+    }
+
+    for idx, node in enumerate(parsed[:35], 1):
+        cfg_path = "/tmp/xray_test.json"
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(build_xray_config(node["outbound"]), f)
+
+        proc = subprocess.Popen(
+            ["xray", "run", "-c", cfg_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1.2)
+        try:
+            r = requests.get(
+                TEST_URL,
+                proxies=proxies,
+                timeout=8,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"},
+            )
+            if r.status_code < 400 and "access denied" not in r.text.lower():
+                print(f"[OK] Connected via node #{idx}: {node['label']} (HTTP {r.status_code})")
+                # Keep xray running in background by exiting cleanly without killing proc
+                return 0
+            print(f"[SKIP] Node #{idx} ({node['label']}) returned HTTP {r.status_code}")
+        except Exception:
+            print(f"[SKIP] Node #{idx} ({node['label']}) timed out / failed")
+
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+
+    print("None of the tested Xray nodes could reach Carrefour UAE.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
