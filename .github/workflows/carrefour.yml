@@ -29,12 +29,13 @@ jobs:
           ref: main
 
       - name: Ensure Python dependencies
-        shell: pwsh
+        shell: powershell
         run: |
           python -m pip install -q requests google-genai playwright pydantic
+          python -m playwright install chromium
 
       - name: Run Carrefour UAE Deal Hunter
-        shell: pwsh
+        shell: powershell
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -60,7 +61,7 @@ jobs:
 
       - name: Save carrefour_deals.db
         if: always()
-        shell: pwsh
+        shell: powershell
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
