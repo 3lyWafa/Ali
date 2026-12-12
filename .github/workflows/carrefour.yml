@@ -33,12 +33,21 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      - name: Install Python & Xray dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests google-genai playwright pydantic
+          pip install requests[socks] google-genai playwright pydantic
           playwright install chromium
           playwright install-deps chromium
+          curl -L -s https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o /tmp/xray.zip
+          sudo unzip -q -o /tmp/xray.zip xray -d /usr/local/bin/
+          sudo chmod +x /usr/local/bin/xray
+
+      - name: Start Xray Proxy Bridge
+        env:
+          XRAY_LINKS: ${{ secrets.XRAY_LINKS }}
+        run: |
+          python xray_bridge.py
 
       - name: Run Carrefour UAE Deal Hunter
         env:
@@ -46,8 +55,8 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           CARREFOUR_COOKIES: ${{ secrets.CARREFOUR_COOKIES }}
-          PROXY_URL: ${{ secrets.PROXY_URL }}
           WATCHLIST_URLS: ${{ secrets.WATCHLIST_URLS }}
+          PROXY_URL: "socks5://127.0.0.1:10808"
           MODES: "scheduled,now,rapid,bulk"
           GEMINI_MODEL: "gemini-2.5-flash-lite"
           DISABLE_HTTP2: "1"
