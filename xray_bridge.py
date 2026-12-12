@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Converts VLESS / TROJAN URIs into a local SOCKS5 proxy (127.0.0.1:10808) via Xray-core
-and automatically finds the first node that can reach Carrefour UAE.
+Finds a working VLESS/Trojan node for Carrefour UAE, exposes a local HTTP proxy
+(http://127.0.0.1:10809), and runs carrefour_deals_hunter.py inside the same process tree.
 """
 import json
 import os
@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 
-SOCKS_PORT = 10808
+HTTP_PORT = 10809
 TEST_URL = "https://www.carrefouruae.com/mafuae/en/"
 
 
@@ -84,7 +84,7 @@ def parse_uri(uri: str) -> dict | None:
             "settings": {"vnext": [{"address": host, "port": port, "users": [user_obj]}]},
             "streamSettings": stream,
         }
-    else:  # trojan
+    else:
         outbound = {
             "protocol": "trojan",
             "settings": {"servers": [{"address": host, "port": port, "password": user_id}]},
@@ -101,9 +101,9 @@ def build_xray_config(outbound: dict) -> dict:
         "inbounds": [
             {
                 "listen": "127.0.0.1",
-                "port": SOCKS_PORT,
-                "protocol": "socks",
-                "settings": {"auth": "noauth", "udp": True},
+                "port": HTTP_PORT,
+                "protocol": "http",
+                "settings": {"allowTransparent": False},
             }
         ],
         "outbounds": [outbound, {"protocol": "freedom", "tag": "direct"}],
@@ -118,21 +118,20 @@ def main() -> int:
         print("No valid VLESS/Trojan links found in XRAY_LINKS.", file=sys.stderr)
         return 1
 
-    # Prioritize Emirates nodes first, then Reality nodes
     parsed.sort(
         key=lambda x: (
             0 if "emirates" in x["label"].lower() or "🇦🇪" in x["label"] else 1,
+            0 if "saudi" in x["label"].lower() or "🇸🇦" in x["label"] else 1,
             0 if x["outbound"]["streamSettings"].get("security") == "reality" else 1,
         )
     )
 
-    proxies = {
-        "http": f"socks5h://127.0.0.1:{SOCKS_PORT}",
-        "https": f"socks5h://127.0.0.1:{SOCKS_PORT}",
-    }
+    proxy_url = f"http://127.0.0.1:{HTTP_PORT}"
+    proxies = {"http": proxy_url, "https": proxy_url}
 
-    for idx, node in enumerate(parsed[:35], 1):
-        cfg_path = "/tmp/xray_test.json"
+    active_proc = None
+    for idx, node in enumerate(parsed, 1):
+        cfg_path = "/tmp/xray_active.json"
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(build_xray_config(node["outbound"]), f)
 
@@ -146,16 +145,16 @@ def main() -> int:
             r = requests.get(
                 TEST_URL,
                 proxies=proxies,
-                timeout=8,
+                timeout=10,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"},
             )
             if r.status_code < 400 and "access denied" not in r.text.lower():
-                print(f"[OK] Connected via node #{idx}: {node['label']} (HTTP {r.status_code})")
-                # Keep xray running in background by exiting cleanly without killing proc
-                return 0
-            print(f"[SKIP] Node #{idx} ({node['label']}) returned HTTP {r.status_code}")
+                print(f"[OK] Connected via node #{idx}: {node['label']} (HTTP {r.status_code})", flush=True)
+                active_proc = proc
+                break
+            print(f"[SKIP] Node #{idx} ({node['label']}) returned HTTP {r.status_code}", flush=True)
         except Exception:
-            print(f"[SKIP] Node #{idx} ({node['label']}) timed out / failed")
+            print(f"[SKIP] Node #{idx} ({node['label']}) timed out / failed", flush=True)
 
         proc.terminate()
         try:
@@ -163,8 +162,22 @@ def main() -> int:
         except Exception:
             proc.kill()
 
-    print("None of the tested Xray nodes could reach Carrefour UAE.", file=sys.stderr)
-    return 1
+    if active_proc is None:
+        print("None of the Xray nodes could reach Carrefour UAE.", file=sys.stderr)
+        return 1
+
+    try:
+        env = os.environ.copy()
+        env["PROXY_URL"] = proxy_url
+        cmd = [sys.executable, "carrefour_deals_hunter.py"] + sys.argv[1:]
+        res = subprocess.run(cmd, env=env)
+        return res.returncode
+    finally:
+        active_proc.terminate()
+        try:
+            active_proc.wait(timeout=3)
+        except Exception:
+            active_proc.kill()
 
 
 if __name__ == "__main__":
