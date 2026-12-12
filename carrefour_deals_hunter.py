@@ -6,10 +6,10 @@ Carrefour UAE Smart Deal Hunter (Scheduled / NOW / Rapid / Bulk)
 ========================================================================
 Pipeline:
 1. Covers all 4 Carrefour UAE delivery modes:
-   - scheduled (Hypermarket / Scheduled)
-   - now       (Carrefour NOW)
-   - rapid     (Carrefour Rapid)
-   - bulk      (Carrefour Bulk / Wholesale)
+  - scheduled (Hypermarket / Scheduled)
+  - now       (Carrefour NOW)
+  - rapid     (Carrefour Rapid)
+  - bulk      (Carrefour Bulk / Wholesale)
 2. Automatically discovers the complete category & subcategory tree under each mode
    (via intercepted Carrefour JSON APIs + __NEXT_DATA__ + navigation DOM) and stores it in SQLite.
 3. Scans priority Offers/Promotions pages in every run PLUS a rotating full-catalog sweep
@@ -180,7 +180,7 @@ class Config:
     telegram_chat_id: str
     modes: tuple[str, ...] = ("scheduled", "now", "rapid", "bulk")
     watchlist_urls: tuple[str, ...] = ()
-    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_model: str = "gemini-2.5-flash-lite"
     carrefour_only: bool = False      # True = exclude third-party Carrefour Marketplace sellers
     min_discount: float = 15.0        # explicit discount % for general categories
     offer_min_discount: float = 12.0  # explicit discount % for offers/promotions pages
@@ -211,7 +211,8 @@ class Config:
     max_digest_items: int = 25
     page_retries: int = 2
     headless: bool = True
-    disable_http2: bool = False       # set DISABLE_HTTP2=1 if you see ERR_HTTP2_PROTOCOL_ERROR
+    disable_http2: bool = True        # True by default to avoid Akamai HTTP/2 hangs on headless Chromium
+    proxy_url: str = ""               # Optional UAE/residential proxy (e.g. http://user:pass@host:port)
     delivery_area: str = ""           # optional area name (e.g. "Al Majaz" or "Dubai Festival City")
     cookies_json: str = ""            # optional exported browser cookies JSON string or file path
     db_path: str = "carrefour_deals.db"
@@ -260,7 +261,7 @@ class Config:
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "") if dry else req("TELEGRAM_CHAT_ID"),
             modes=modes,
             watchlist_urls=watch_urls,
-            gemini_model=os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite",
+            gemini_model=os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash-lite",
             carrefour_only=flag("CARREFOUR_ONLY", False),
             min_discount=num("MIN_DISCOUNT", 15.0),
             offer_min_discount=num("OFFER_MIN_DISCOUNT", 12.0),
@@ -291,7 +292,8 @@ class Config:
             max_digest_items=num("MAX_DIGEST_ITEMS", 25, int),
             page_retries=num("PAGE_RETRIES", 2, int),
             headless=os.environ.get("HEADLESS", "1").lower() not in ("0", "false", "no"),
-            disable_http2=flag("DISABLE_HTTP2", False),
+            disable_http2=flag("DISABLE_HTTP2", True),
+            proxy_url=os.environ.get("PROXY_URL", "").strip(),
             delivery_area=os.environ.get("DELIVERY_AREA", "").strip(),
             cookies_json=os.environ.get("CARREFOUR_COOKIES", "").strip(),
             db_path=os.environ.get("DB_PATH") or "carrefour_deals.db",
@@ -679,7 +681,6 @@ def normalize_category_url(href: str) -> str:
     path = parsed.path.rstrip("/")
     if not path.startswith("/mafuae/"):
         return ""
-    # Preserve promotion filter if present, strip pagination/tracking params
     qs = parse_qs(parsed.query)
     kept = {}
     if "filter" in qs:
@@ -710,7 +711,6 @@ def recompute_savings(d: Deal) -> None:
     if d.price is None or d.price <= 0:
         return
 
-    # Guard against inverted old_price
     if d.old_price is not None and d.old_price <= d.price:
         d.old_price = None
 
@@ -801,7 +801,6 @@ def parse_json_product(obj: dict, target: Target) -> Deal | None:
     if not sku or len(title) < 4:
         return None
 
-    # Availability check
     avail = obj.get("availability")
     in_stock = True
     if isinstance(avail, dict):
@@ -812,7 +811,6 @@ def parse_json_product(obj: dict, target: Target) -> Deal | None:
     if not in_stock:
         return None
 
-    # Price parsing: strictly separate current selling price from original pre-discount price
     price_obj = obj.get("price")
     price: float | None = None
     old_price: float | None = None
@@ -855,7 +853,6 @@ def parse_json_product(obj: dict, target: Target) -> Deal | None:
     else:
         old_price = None
 
-    # URL
     links = obj.get("links") or {}
     href = ""
     if isinstance(links, dict):
@@ -870,7 +867,6 @@ def parse_json_product(obj: dict, target: Target) -> Deal | None:
     if not url:
         return None
 
-    # Image
     image = ""
     if isinstance(links, dict):
         imgs = links.get("images") or links.get("defaultImages") or []
@@ -886,7 +882,6 @@ def parse_json_product(obj: dict, target: Target) -> Deal | None:
     if image.startswith("//"):
         image = "https:" + image
 
-    # Brand & pack size
     brand_obj = obj.get("brand")
     brand = clean_text(brand_obj.get("name") if isinstance(brand_obj, dict) else str(brand_obj or ""))
     size_str = clean_text(str(obj.get("size") or obj.get("unit") or obj.get("packSize") or ""))
@@ -895,7 +890,6 @@ def parse_json_product(obj: dict, target: Target) -> Deal | None:
         if pm:
             size_str = pm.group(0)
 
-    # Seller / Marketplace detection
     supplier = clean_text(str(obj.get("supplier") or obj.get("sellerName") or obj.get("vendor") or ""))
     is_mp = obj.get("isMarketplace") or obj.get("isMarketPlace")
     if is_mp is True:
@@ -908,7 +902,6 @@ def parse_json_product(obj: dict, target: Target) -> Deal | None:
         sold_by_crf = True
         seller_name = "Carrefour UAE"
 
-    # Promotions / Badges / Bank promos
     promo_badge = ""
     bank_promo = ""
     coupon = ""
@@ -983,7 +976,6 @@ def parse_dom_card(raw: dict, target: Target) -> Deal | None:
     if price is None:
         nums = prices_in_text(raw_text)
         if nums:
-            # On Carrefour cards, current price is typically lower than strikethrough price
             price = min(nums[:2]) if len(nums) >= 2 and max(nums[:2]) <= min(nums[:2]) * 6 else nums[0]
             higher = [n for n in nums if n > price * 1.03]
             if old_price is None and higher:
@@ -1154,6 +1146,9 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 
 class Store:
     def __init__(self, path: str):
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
@@ -1480,7 +1475,6 @@ JS_EXTRACT_DOM_CARDS = r"""
     const sku = m[1];
     if (seen.has(sku)) continue;
 
-    // Walk up to find the product card container
     let card = a.closest('[data-testid*="product"], [data-testid*="card"], article, li') || a.parentElement;
     for (let i = 0; i < 5 && card && card.parentElement; i++) {
       if ((card.innerText || '').match(/AED|د\.إ/i)) break;
@@ -1657,17 +1651,24 @@ def activate_mode(page, spec: ModeSpec, cfg: Config) -> tuple[bool, list[dict]]:
     page.on("response", on_response)
     activated = False
     try:
-        # 1. Try direct mode entry URLs first
+        # 1. Try direct mode entry URLs using wait_until="commit" so heavy analytics scripts never block navigation
         for entry_url in spec.entry_urls:
             try:
-                resp = page.goto(entry_url, timeout=45_000, wait_until="domcontentloaded")
-                page.wait_for_timeout(random.randint(1800, 2800))
+                resp = page.goto(entry_url, timeout=25_000, wait_until="commit")
+                page.wait_for_timeout(random.randint(2500, 4000))
                 if resp and resp.status < 400 and not is_blocked(page):
                     dismiss_popups(page)
                     activated = True
                     break
+                log.warning(
+                    "[%s] Entry %s returned status=%s title=%r",
+                    spec.key,
+                    entry_url,
+                    resp.status if resp else None,
+                    page.title(),
+                )
             except Exception as e:
-                log.debug("Entry %s failed for %s: %s", entry_url, spec.key, e)
+                log.warning("[%s] Entry %s failed: %s", spec.key, entry_url, e)
 
         if not activated:
             return False, captured_jsons
@@ -1889,10 +1890,10 @@ def fetch_target_deals(page, target: Target, store: Store, cfg: Config, debug: b
             page.on("response", on_resp)
             try:
                 log.info("[%s] Fetching %s (page %d/%d, attempt %d)", target.mode, target.name, page_idx + 1, target.max_pages, attempt)
-                resp = page.goto(page_url, timeout=45_000, wait_until="domcontentloaded")
+                resp = page.goto(page_url, timeout=30_000, wait_until="commit")
                 if resp is not None and resp.status >= 400:
                     raise ScrapeError(f"HTTP {resp.status}")
-                page.wait_for_timeout(random.randint(1400, 2300))
+                page.wait_for_timeout(random.randint(2500, 3800))
                 if is_blocked(page):
                     raise ScrapeError(f"blocked / captcha (title={page.title()!r})")
 
@@ -2014,10 +2015,10 @@ def enrich_candidates(context, candidates: list[Deal], snapshots: dict[str, dict
     try:
         for d in to_enrich:
             try:
-                resp = page.goto(d.url, timeout=25_000, wait_until="domcontentloaded")
+                resp = page.goto(d.url, timeout=22_000, wait_until="commit")
                 if resp is not None and resp.status >= 400:
                     continue
-                page.wait_for_timeout(random.randint(600, 1100))
+                page.wait_for_timeout(random.randint(1200, 2000))
                 if is_blocked(page):
                     log.warning("Hit block/captcha during PDP enrichment; stopping enrichment gracefully.")
                     break
@@ -2029,7 +2030,6 @@ def enrich_candidates(context, candidates: list[Deal], snapshots: dict[str, dict
                 if len(real_title) >= 5:
                     d.title = real_title[:160]
 
-                # Prefer structured JSON from __NEXT_DATA__ or JSON-LD
                 ld = info.get("ldJson") or {}
                 if isinstance(ld, dict):
                     offers = ld.get("offers") or {}
@@ -2120,10 +2120,10 @@ def fetch_watchlist(page, urls: tuple[str, ...]) -> list[WatchItem]:
     items: list[WatchItem] = []
     for url in urls:
         try:
-            resp = page.goto(url, timeout=30_000, wait_until="domcontentloaded")
+            resp = page.goto(url, timeout=25_000, wait_until="commit")
             if resp and resp.status >= 400:
                 continue
-            page.wait_for_timeout(1200)
+            page.wait_for_timeout(2000)
             if is_blocked(page):
                 continue
             info = page.evaluate(JS_EXTRACT_PDP_DETAILS)
@@ -2186,9 +2186,9 @@ For EVERY item that qualifies (score >= {cfg.min_ai_score}), return:
 - id: exact input id
 - score: 1 to 10
 - tag: MUST be one of:
-    * "resale_steal" -> Priced clearly below real UAE market/resale value (a no-brainer buy/flip, especially electronics/appliances/coffee/bulk).
-    * "value_gem"    -> Exceptional unit economics (AED/kg, AED/L, AED/piece, AED/Watt) or high-utility branded item at a surprisingly low absolute price.
-    * "deal"         -> Solid genuine discount or verified DB price drop.
+  - "resale_steal" -> Priced clearly below real UAE market/resale value (a no-brainer buy/flip, especially electronics/appliances/coffee/bulk).
+  - "value_gem"    -> Exceptional unit economics (AED/kg, AED/L, AED/piece, AED/Watt) or high-utility branded item at a surprisingly low absolute price.
+  - "deal"         -> Solid genuine discount or verified DB price drop.
 - reason: One crisp Arabic sentence (max 115 chars) explaining the REAL value (unit economics / market comparison — never generic fluff).
 
 Calibration (1–10):
@@ -2290,7 +2290,6 @@ def review_with_ai(cfg: Config, deals: list[Deal], client=None) -> tuple[dict[in
             if v.id in valid_ids and v.score >= cfg.min_ai_score:
                 approved[v.id] = v
 
-    # Safety net: strong real DB drop always included even if AI skips it
     for d in deals:
         if d.id in approved:
             continue
@@ -2667,7 +2666,7 @@ def health_alert(cfg: Config, store: Store, tg: Telegram, failed: list[str], now
     last = float(store.meta_get("last_health_alert") or 0)
     if now - last < 12 * 3600:
         return
-    text = "⚠️ <b>صائد عروض كارفور متوقف</b>\nفشل جلب الصفحات (غالباً حظر أو تحدي حماية):\n" + "\n".join(
+    text = "⚠️ <b>صائد عروض كارفور متوقف</b>\nفشل جلب الصفحات (غالباً حظر IP أو تحدي حماية Akamai):\n" + "\n".join(
         f"• {html.escape(n)}" for n in failed[:15]
     )
     if tg.send_text(text):
@@ -2692,8 +2691,12 @@ def run(cfg: Config, debug: bool = False) -> int:
         if cfg.disable_http2:
             launch_args.append("--disable-http2")
 
+        launch_options: dict[str, Any] = {"headless": cfg.headless, "args": launch_args}
+        if cfg.proxy_url:
+            launch_options["proxy"] = {"server": cfg.proxy_url}
+
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=cfg.headless, args=launch_args)
+            browser = pw.chromium.launch(**launch_options)
             try:
                 context = browser.new_context(
                     user_agent=cfg.user_agent or default_user_agent(browser.version),
@@ -2914,11 +2917,12 @@ def run(cfg: Config, debug: bool = False) -> int:
                 time.sleep(1.0)
 
         if not cfg.dry_run:
-            approved_keys = {d.key for d, _ in approved}
             for d in regular_candidates:
-                if d.id in reviewed_ids and d.key not in approved_keys:
-                    rev_price = d.effective_price if d.effective_price is not None else d.price
-                    store.mark_reviewed(d.key, rev_price, now)
+                if d.id in reviewed_ids:
+                    prev = store.get(d.key)
+                    if prev is None or (prev["last_alert_ts"] or 0) < now:
+                        rev_price = d.effective_price if d.effective_price is not None else d.price
+                        store.mark_reviewed(d.key, rev_price, now)
             store.commit()
 
         log.info(
