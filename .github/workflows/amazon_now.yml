@@ -1,78 +1,78 @@
-name: Amazon Now Deal Hunter
+name: Amazon.ae NOW Deal Hunter
 
 on:
   workflow_dispatch:
+    inputs:
+      args:
+        description: "Optional CLI flags (e.g. --dry-run or --debug)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: write
 
 concurrency:
   group: amazon-now-hunter
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   hunt-now:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.11"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
-          pip install playwright google-genai pydantic requests
+          python -m pip install --upgrade pip
+          pip install requests google-genai playwright pydantic
           playwright install chromium
+          playwright install-deps chromium
 
-      - name: Run Amazon Now Hunter
+      - name: Run Amazon Now Deal Hunter
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           AMAZON_COOKIES_JSON: ${{ secrets.AMAZON_COOKIES_JSON }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
-          NOW_URLS: ${{ vars.NOW_URLS }}
-          NOW_MIN_DISCOUNT: ${{ vars.NOW_MIN_DISCOUNT }}
-          NOW_INSTANT_DROP_PCT: ${{ vars.NOW_INSTANT_DROP_PCT }}
-          NOW_MIN_PRICE_AED: ${{ vars.NOW_MIN_PRICE_AED }}
-          NOW_MIN_AI_SCORE: ${{ vars.NOW_MIN_AI_SCORE }}
-          NOW_HOT_AI_SCORE: ${{ vars.NOW_HOT_AI_SCORE }}
-          NOW_SEND_DIGEST: ${{ vars.NOW_SEND_DIGEST }}
-          NOW_ENRICH_DETAILS: ${{ vars.NOW_ENRICH_DETAILS }}
-          NOW_MAX_ENRICH_ITEMS: ${{ vars.NOW_MAX_ENRICH_ITEMS }}
-          NOW_MAX_ITEMS: ${{ vars.NOW_MAX_ITEMS }}
-        run: python amazon_now_hunter.py
+          NOW_URLS: ${{ secrets.NOW_URLS }}
+          AFFILIATE_TAG: ${{ secrets.AFFILIATE_TAG }}
+          GEMINI_MODEL: "gemini-2.5-flash-lite"
+          NOW_MOBILE: "1"
+          NOW_DB_PATH: "deals_now.db"
+          HEADLESS: "1"
+        run: |
+          python amazon_now_hunter.py ${{ github.event.inputs.args }}
 
-      - name: Save updated deals_now.db
+      - name: Upload debug artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: amazon-now-debug
+          path: debug/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Save deals_now.db
         if: always()
         run: |
-          if [ ! -f deals_now.db ]; then
-            echo "deals_now.db not found, skipping."
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          cp deals_now.db /tmp/deals_now.db
-          for i in 1 2 3 4 5; do
-            git fetch origin main
-            git reset --hard origin/main
-            cp /tmp/deals_now.db deals_now.db
-            if [ -z "$(git status --porcelain deals_now.db)" ]; then
-              echo "No changes in deals_now.db"
-              exit 0
-            fi
-            git add -f deals_now.db
-            git commit -m "Update deals_now.db [skip ci]"
-            if git push origin HEAD:main; then
-              echo "Saved deals_now.db successfully."
-              exit 0
-            fi
-            echo "Push conflict (attempt $i), retrying..."
-            sleep $((i * 2))
-          done
-          exit 1
+          git add deals_now.db
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update deals_now.db"
+            git pull --rebase origin main
+            git push origin main
+          fi
