@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Finds a working VLESS/Trojan node for Carrefour UAE, exposes a local HTTP proxy
-(http://127.0.0.1:10809), and runs carrefour_deals_hunter.py inside the same process tree.
+Finds a working VLESS/Trojan node for Carrefour UAE by testing directly with
+Playwright Chromium (so Akamai/gRPC bottlenecks are caught), exposes a local
+HTTP proxy (http://127.0.0.1:10809), and runs carrefour_deals_hunter.py.
 """
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 import time
 from urllib.parse import parse_qs, unquote, urlparse
 
-import requests
+from playwright.sync_api import sync_playwright
 
 HTTP_PORT = 10809
 TEST_URL = "https://www.carrefouruae.com/mafuae/en/"
@@ -118,52 +119,75 @@ def main() -> int:
         print("No valid VLESS/Trojan links found in XRAY_LINKS.", file=sys.stderr)
         return 1
 
-    parsed.sort(
-        key=lambda x: (
-            0 if "emirates" in x["label"].lower() or "🇦🇪" in x["label"] else 1,
-            0 if "saudi" in x["label"].lower() or "🇸🇦" in x["label"] else 1,
-            0 if x["outbound"]["streamSettings"].get("security") == "reality" else 1,
-        )
-    )
+    # Prioritize TCP/Reality nodes over gRPC/xhttp because Chromium opens many parallel sockets
+    def node_rank(item: dict) -> tuple[int, int, int]:
+        lbl = item["label"].lower()
+        net = item["outbound"]["streamSettings"].get("network", "")
+        sec = item["outbound"]["streamSettings"].get("security", "")
+        geo_rank = 0 if ("emirates" in lbl or "🇦🇪" in lbl or "saudi" in lbl or "🇸🇦" in lbl) else 1
+        net_rank = 0 if net == "tcp" else (1 if net == "ws" else 2)
+        sec_rank = 0 if sec == "reality" else 1
+        return (geo_rank, net_rank, sec_rank)
+
+    parsed.sort(key=node_rank)
 
     proxy_url = f"http://127.0.0.1:{HTTP_PORT}"
-    proxies = {"http": proxy_url, "https": proxy_url}
-
     active_proc = None
-    for idx, node in enumerate(parsed, 1):
-        cfg_path = "/tmp/xray_active.json"
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(build_xray_config(node["outbound"]), f)
 
-        proc = subprocess.Popen(
-            ["xray", "run", "-c", cfg_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            headless=True,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--disable-http2",
+                "--disable-quic",
+            ],
+            proxy={"server": proxy_url},
         )
-        time.sleep(1.2)
         try:
-            r = requests.get(
-                TEST_URL,
-                proxies=proxies,
-                timeout=10,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"},
+            context = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                viewport={"width": 1366, "height": 768},
+                locale="en-AE",
+                timezone_id="Asia/Dubai",
             )
-            if r.status_code < 400 and "access denied" not in r.text.lower():
-                print(f"[OK] Connected via node #{idx}: {node['label']} (HTTP {r.status_code})", flush=True)
-                active_proc = proc
-                break
-            print(f"[SKIP] Node #{idx} ({node['label']}) returned HTTP {r.status_code}", flush=True)
-        except Exception:
-            print(f"[SKIP] Node #{idx} ({node['label']}) timed out / failed", flush=True)
+            page = context.new_page()
+            page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except Exception:
-            proc.kill()
+            for idx, node in enumerate(parsed, 1):
+                cfg_path = "/tmp/xray_active.json"
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    json.dump(build_xray_config(node["outbound"]), f)
+
+                proc = subprocess.Popen(
+                    ["xray", "run", "-c", cfg_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                time.sleep(1.2)
+                try:
+                    resp = page.goto(TEST_URL, timeout=12_000, wait_until="commit")
+                    status = resp.status if resp else 0
+                    title = (page.title() or "").lower()
+                    if 200 <= status < 400 and "access denied" not in title:
+                        print(f"[OK] Browser connected via node #{idx}: {node['label']} (HTTP {status})", flush=True)
+                        active_proc = proc
+                        break
+                    print(f"[SKIP] Node #{idx} ({node['label']}) browser got HTTP {status} / title={title!r}", flush=True)
+                except Exception as e:
+                    err = str(e).splitlines()[0][:90]
+                    print(f"[SKIP] Node #{idx} ({node['label']}) browser failed: {err}", flush=True)
+
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+        finally:
+            browser.close()
 
     if active_proc is None:
-        print("None of the Xray nodes could reach Carrefour UAE.", file=sys.stderr)
+        print("None of the Xray nodes worked with Playwright Chromium.", file=sys.stderr)
         return 1
 
     try:
