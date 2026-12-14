@@ -2,7 +2,7 @@ name: UAE Shopify Deals Tracker
 
 on:
   schedule:
-    - cron: "0 */2 * * *"   # كل ساعتين
+    - cron: "0 */1 * * *"   # كل ساعتين
   workflow_dispatch:         # للتشغيل اليدوي أو عبر cron-job.org
 
 permissions:
