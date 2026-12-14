@@ -1,0 +1,58 @@
+name: UAE Shopify Deals Tracker
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"   # كل ساعتين
+  workflow_dispatch:         # للتشغيل اليدوي أو عبر cron-job.org
+
+permissions:
+  contents: write
+
+concurrency:
+  group: shopify-deals-tracker
+  cancel-in-progress: false
+
+jobs:
+  track-shopify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      - name: Run Shopify Deals Tracker
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SHOPIFY_DB_PATH: shopify_deals.db
+        run: python shopify_deals_hunter.py
+
+      - name: Commit and push updated SQLite database
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -n "$(git status --porcelain shopify_deals.db)" ]; then
+            git add shopify_deals.db
+            git commit -m "chore: update shopify_deals.db [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase --autostash && git push && break
+              echo "Push conflict, retrying ($i/3)..."
+              sleep 5
+            done
+          else
+            echo "No changes in shopify_deals.db"
+          fi
