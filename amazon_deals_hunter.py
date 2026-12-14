@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Amazon.ae Smart Deal Hunter — vNext Multi-Category Fair-Share Engine
-====================================================================
+Amazon.ae Smart Deal Hunter — Multi-Category Fair-Share + Big-Savings & Glitch Radar + UAE Market Verifier
+==========================================================================================================
 Pipeline:
 1. Stratified Multi-Category Exploration (guarantees diversity on EVERY run):
    - Core Always-On: Amazon Outlet, Today's Deals, Coupons, High-Value Warehouse (>80-100 AED).
@@ -10,10 +10,13 @@ Pipeline:
      [Global Store] | [Coffee Beans & Grocery] | [Women's, Kids' & Men's Fashion] | [Bikes, Books & Baby]
 2. Scrape personal public Amazon.ae Wishlist (WATCHLIST_URL) for instant price/stock alerts.
 3. Save price snapshots in SQLite (deals.db) and compare against last-seen price, 30d/365d medians & min/max.
-4. Fair-Share Round-Robin Selection across all category buckets for Enrichment, AI Review & Telegram Alerts
-   so no single category can monopolize the feed.
+4. Fair-Share Round-Robin Selection across all category buckets for Enrichment, AI Review & Telegram Alerts.
 5. Variant/Size Arbitrage Scanner on /dp/ASIN + strict separation of standard coupons vs. bank/installment offers.
-6. Price Glitch Radar + UAE Market Trader AI scoring across all 12 categories.
+6. Dual Urgent Radar (Sent IMMEDIATELY before AI queue, with distinct logos in the same channel):
+   - 🚨🚨 Price Glitch Radar: >=45% DB/variant drop or >=65% verified explicit discount.
+   - 💥💰⚡ Big-Savings Radar: >=35% DB drop, OR >=25% DB drop with >=500 AED saved, OR >=30% & >=500 AED trusted drop.
+7. Hybrid UAE Market Price Verifier (Local Noon/Carrefour DBs + Live Search Grounding, 24h cache + Fake-Deal Shield).
+8. Two-tier Telegram alerts (Hot individual alerts + Clean Digest, strictly no repeats).
 
 Usage:
     python amazon_deals_hunter.py
@@ -23,6 +26,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import glob
 import html
 import json
 import logging
@@ -58,37 +62,45 @@ class Config:
     telegram_chat_id: str
     watchlist_url: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
-    amazon_only: bool = False         # require Amazon as seller (checked accurately after enrichment)
-    min_discount: float = 10.0        # explicit discount % for general pages
-    tracked_min_discount: float = 8.0 # sensitivity for dedicated category searches, outlet & global store
-    instant_drop_pct: float = 7.0     # drop vs. last recorded price (general pages)
-    tracked_drop_pct: float = 5.0     # drop vs. last recorded price (dedicated category searches)
-    hist_drop_pct: float = 10.0       # drop vs. 30d/365d median needed to become a candidate
-    direct_drop_pct: float = 12.0     # safety net: real DB drop % always included even if AI skips it
-    glitch_drop_pct: float = 45.0     # Price Glitch Radar: real DB plunge OR hidden size drop %
-    glitch_explicit_pct: float = 65.0 # Price Glitch Radar: verified extreme explicit discount %
-    max_glitch_alerts: int = 8        # cap urgent glitch alerts per run
-    max_value_gems: int = 60          # dedicated quota for unbadged high-value/low-price gem candidates
-    max_per_category_hot: int = 2     # fair-share cap per category in individual hot alerts
-    max_per_category_digest: int = 4  # fair-share cap per category in digest summary
-    hist_min_samples: int = 3         # minimum samples before 30d/365d median is trusted
+    market_check_enabled: bool = True      # Hybrid Noon/UAE market price comparison on top deals
+    market_check_model: str = ""           # Optional override; defaults to gemini_model
+    max_market_checks: int = 16            # Max live market lookups per run (cached 24h in SQLite)
+    market_cache_hours: int = 24
+    drop_if_overpriced: bool = True        # Suppress alert if Amazon is >5% pricier than exact Noon/UAE match
+    amazon_only: bool = False              # require Amazon as seller (checked accurately after enrichment)
+    min_discount: float = 10.0             # explicit discount % for general pages
+    tracked_min_discount: float = 8.0      # sensitivity for dedicated category searches, outlet & global store
+    instant_drop_pct: float = 7.0          # drop vs. last recorded price (general pages)
+    tracked_drop_pct: float = 5.0          # drop vs. last recorded price (dedicated category searches)
+    hist_drop_pct: float = 10.0            # drop vs. 30d/365d median needed to become a candidate
+    direct_drop_pct: float = 12.0          # safety net: real DB drop % always included even if AI skips it
+    glitch_drop_pct: float = 45.0          # Price Glitch Radar: real DB plunge OR hidden size drop %
+    glitch_explicit_pct: float = 65.0      # Price Glitch Radar: verified extreme explicit discount %
+    savings_radar_drop_pct: float = 35.0   # Big-Savings Radar: real DB drop % trigger
+    savings_radar_min_drop_pct: float = 25.0 # Big-Savings Radar: DB drop % when paired with >= min_aed saved
+    savings_radar_min_aed: float = 500.0   # Big-Savings Radar: high absolute AED savings threshold
+    max_glitch_alerts: int = 8             # cap urgent radar alerts (glitches + big savings) per run
+    max_value_gems: int = 60               # dedicated quota for unbadged high-value/low-price gem candidates
+    max_per_category_hot: int = 2          # fair-share cap per category in individual hot alerts
+    max_per_category_digest: int = 4       # fair-share cap per category in digest summary
+    hist_min_samples: int = 3              # minimum samples before 30d/365d median is trusted
     hist_year_days: int = 365
-    redrop_pct: float = 5.0           # alerted deals ONLY repeat if price drops >= this % below last alerted price
-    review_ttl_days: int = 2          # re-review rejected (never alerted) items after this many days
-    min_ai_score: int = 5             # minimum score to show (5-6 go to Digest, 7+ go as Hot Alerts)
-    hot_ai_score: int = 7             # threshold for immediate individual photo alerts
-    send_digest: bool = True          # group 5-6 deals in one clean digest message
-    enrich_details: bool = True       # visit /dp/ASIN for top diverse candidates & all potential glitches
-    max_enrich_items: int = 80        # cap product pages visited per run (distributed fairly across categories)
-    custom_max_pages: int = 2         # numbered pages to crawl per search target (keeps runs fast & diverse)
+    redrop_pct: float = 5.0                # alerted deals ONLY repeat if price drops >= this % below last alerted price
+    review_ttl_days: int = 2               # re-review rejected (never alerted) items after this many days
+    min_ai_score: int = 5                  # minimum score to show (5-6 go to Digest, 7+ go as Hot Alerts)
+    hot_ai_score: int = 7                  # threshold for immediate individual photo alerts
+    send_digest: bool = True               # group 5-6 deals in one clean digest message
+    enrich_details: bool = True            # visit /dp/ASIN for top diverse candidates & all urgent radar items
+    max_enrich_items: int = 80             # cap product pages visited per run (distributed fairly across categories)
+    custom_max_pages: int = 2              # numbered pages to crawl per search target
     max_per_page: int = 100
-    max_deals_items: int = 250        # Today's Deals infinite scroll cap
-    max_coupons_items: int = 200      # Coupons section infinite scroll cap
-    max_outlet_items: int = 200       # Amazon Outlet infinite scroll cap
+    max_deals_items: int = 250             # Today's Deals infinite scroll cap
+    max_coupons_items: int = 200           # Coupons section infinite scroll cap
+    max_outlet_items: int = 200            # Amazon Outlet infinite scroll cap
     max_ai_items: int = 220
     ai_batch_size: int = 40
-    max_alerts_per_run: int = 12      # max individual hot photo alerts per run
-    max_digest_items: int = 25        # max good deals inside the digest per run
+    max_alerts_per_run: int = 12           # max individual hot photo alerts per run
+    max_digest_items: int = 25             # max good deals inside the digest per run
     page_retries: int = 2
     headless: bool = True
     db_path: str = "deals.db"
@@ -127,6 +139,11 @@ class Config:
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "") if dry else req("TELEGRAM_CHAT_ID"),
             watchlist_url=os.environ.get("WATCHLIST_URL", "").strip(),
             gemini_model=os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite",
+            market_check_enabled=flag("MARKET_CHECK_ENABLED", True),
+            market_check_model=os.environ.get("MARKET_CHECK_MODEL", "").strip(),
+            max_market_checks=num("MAX_MARKET_CHECKS", 16, int),
+            market_cache_hours=num("MARKET_CACHE_HOURS", 24, int),
+            drop_if_overpriced=flag("DROP_IF_OVERPRICED", True),
             amazon_only=flag("AMAZON_ONLY", False),
             min_discount=num("MIN_DISCOUNT", 10.0),
             tracked_min_discount=num("TRACKED_MIN_DISCOUNT", 8.0),
@@ -136,6 +153,9 @@ class Config:
             direct_drop_pct=num("DIRECT_DROP_PCT", 12.0),
             glitch_drop_pct=num("GLITCH_DROP_PCT", 45.0),
             glitch_explicit_pct=num("GLITCH_EXPLICIT_PCT", 65.0),
+            savings_radar_drop_pct=num("SAVINGS_RADAR_DROP_PCT", 35.0),
+            savings_radar_min_drop_pct=num("SAVINGS_RADAR_MIN_DROP_PCT", 25.0),
+            savings_radar_min_aed=num("SAVINGS_RADAR_MIN_AED", 500.0),
             max_glitch_alerts=num("MAX_GLITCH_ALERTS", 8, int),
             max_value_gems=num("MAX_VALUE_GEMS", 60, int),
             max_per_category_hot=num("MAX_PER_CATEGORY_HOT", 2, int),
@@ -352,7 +372,7 @@ def build_stratified_tracks(cp: int) -> list[tuple[str, list[Target]]]:
                 ),
             ],
         ),
-        # Track 4: Under 100 AED Home & Tech Gems (الرفايع ولقطات أقل من 100 درهم)
+        # Track 4: Under 100 AED Home & Tech Gems
         (
             "under_100",
             [
@@ -400,7 +420,7 @@ def build_stratified_tracks(cp: int) -> list[tuple[str, list[Target]]]:
                 ),
             ],
         ),
-        # Track 5: Amazon Global Store (المتجر العالمي — شحن دولي برايم)
+        # Track 5: Amazon Global Store
         (
             "global_store",
             [
@@ -592,45 +612,13 @@ def build_targets(cfg: Config, store: "Store") -> list[Target]:
     """Always-on high-value hubs (Outlet, Deals, Coupons, Quality Warehouse) + 1 fresh target from ALL 8 tracks."""
     cp = max(1, cfg.custom_max_pages)
     targets = [
-        # --- Always-On Core Hubs ---
-        Target(
-            "قسم الأوتلت (Amazon Outlet)",
-            f"{BASE_URL}/outlet",
-            "outlet",
-            "outlet",
-            max_pages=1,
-        ),
-        Target(
-            "المستعمل (Warehouse) — وصل حديثاً (+80 درهم)",
-            f"{BASE_URL}/s?i=warehouse-deals&low-price=80&s=date-desc-rank",
-            "warehouse",
-            "warehouse",
-            max_pages=2,
-        ),
-        Target(
-            "المستعمل (Warehouse) — الأعلى تقييماً (+100 درهم)",
-            f"{BASE_URL}/s?i=warehouse-deals&low-price=100&s=review-rank",
-            "warehouse",
-            "warehouse",
-            max_pages=1,
-        ),
-        Target(
-            "قسم الكوبونات (Coupons)",
-            "https://www.amazon.ae/deals?language=ar&_encoding=UTF8&ref_=sv_gb_2&bubble-id=deals-collection-coupons",
-            "coupons",
-            "coupons_deals",
-            max_pages=1,
-        ),
-        Target(
-            "عروض اليوم (Deals)",
-            f"{BASE_URL}/gp/goldbox",
-            "deals",
-            "coupons_deals",
-            max_pages=1,
-        ),
+        Target("قسم الأوتلت (Amazon Outlet)", f"{BASE_URL}/outlet", "outlet", "outlet", max_pages=1),
+        Target("المستعمل (Warehouse) — وصل حديثاً (+80 درهم)", f"{BASE_URL}/s?i=warehouse-deals&low-price=80&s=date-desc-rank", "warehouse", "warehouse", max_pages=2),
+        Target("المستعمل (Warehouse) — الأعلى تقييماً (+100 درهم)", f"{BASE_URL}/s?i=warehouse-deals&low-price=100&s=review-rank", "warehouse", "warehouse", max_pages=1),
+        Target("قسم الكوبونات (Coupons)", "https://www.amazon.ae/deals?language=ar&_encoding=UTF8&ref_=sv_gb_2&bubble-id=deals-collection-coupons", "coupons", "coupons_deals", max_pages=1),
+        Target("عروض اليوم (Deals)", f"{BASE_URL}/gp/goldbox", "deals", "coupons_deals", max_pages=1),
     ]
 
-    # Stratified Rotation: pick 1 target from EACH of the 8 specialized tracks on every single run
     picked_names: list[str] = []
     for track_id, pool in build_stratified_tracks(cp):
         if not pool:
@@ -690,6 +678,13 @@ class Deal:
     cheapest_variant: str = ""
     variant_sibling_price: float | None = None
     variant_drop_pct: float | None = None
+    # UAE Market Comparison (Noon / Carrefour / Sharaf DG / Jumbo / LuLu)
+    market_store: str = ""
+    market_price: float | None = None
+    market_diff_aed: float | None = None
+    market_diff_pct: float | None = None
+    market_note: str = ""
+    market_overpriced: bool = False
     # Snapshot & Historical DB comparison
     last_price: float | None = None
     last_price_ts: float | None = None
@@ -706,8 +701,9 @@ class Deal:
     year_max: float | None = None
     db_samples: int = 0
     is_all_time_low: bool = False
-    # Special Discovery Lanes
-    is_potential_glitch: bool = False
+    # Urgent Radar & Discovery Lanes
+    is_potential_glitch: bool = False   # True for BOTH "glitch" and "big_savings" urgent radar items
+    radar_kind: str = ""                # "" | "glitch" | "big_savings"
     glitch_reason: str = ""
     is_value_gem_candidate: bool = False
     id: int = -1
@@ -1031,7 +1027,9 @@ def detect_seller_from_card(text: str, target_kind: str) -> tuple[str, bool | No
 def parse_price(s: str | None) -> float | None:
     if not s:
         return None
-    cleaned = _CTRL_RE.sub(" ", s).translate(_AR_DIGITS)
+    if isinstance(s, (int, float)):
+        return float(s) if s > 0 else None
+    cleaned = _CTRL_RE.sub(" ", str(s)).translate(_AR_DIGITS)
     m = _NUM_RE.search(cleaned)
     if not m:
         return None
@@ -1417,7 +1415,7 @@ def parse_watch_card(raw: dict) -> WatchItem | None:
 
 
 # --------------------------------------------------------------------------- #
-# Persistence: SQLite (backward-compatible with existing deals.db)
+# Persistence: SQLite (backward-compatible + 24h Market Comparison Cache)
 # --------------------------------------------------------------------------- #
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS products (
@@ -1437,6 +1435,14 @@ CREATE TABLE IF NOT EXISTS watchlist (
     max_price REAL,
     in_stock INTEGER,
     last_seen REAL
+);
+CREATE TABLE IF NOT EXISTS market_cache (
+    key TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    store_name TEXT,
+    market_price REAL,
+    confidence TEXT,
+    note TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
@@ -1490,6 +1496,27 @@ class Store:
                  in_stock=excluded.in_stock,
                  last_seen=excluded.last_seen""",
             (key, title, url, last_price, min_price, max_price, in_stock, now),
+        )
+
+    def market_cache_get(self, key: str, now: float, ttl_hours: int = 24):
+        row = self.db.execute("SELECT * FROM market_cache WHERE key=?", (key,)).fetchone()
+        if row and (now - float(row["ts"])) <= ttl_hours * 3600:
+            return row
+        return None
+
+    def market_cache_set(
+        self, key: str, now: float, store_name: str, market_price: float | None, confidence: str, note: str
+    ) -> None:
+        self.db.execute(
+            """INSERT INTO market_cache(key,ts,store_name,market_price,confidence,note)
+               VALUES(?,?,?,?,?,?)
+               ON CONFLICT(key) DO UPDATE SET
+                 ts=excluded.ts,
+                 store_name=excluded.store_name,
+                 market_price=excluded.market_price,
+                 confidence=excluded.confidence,
+                 note=excluded.note""",
+            (key, now, store_name, market_price, confidence, note),
         )
 
     def snapshot_stats(self, key: str, current_price: float | None, now: float, year_days: int = 365) -> dict:
@@ -1569,6 +1596,7 @@ class Store:
     def prune(self, now: float, price_days: int = 365, product_days: int = 365) -> None:
         self.db.execute("DELETE FROM prices WHERE ts<?", (now - price_days * 86400,))
         self.db.execute("DELETE FROM products WHERE last_seen<?", (now - product_days * 86400,))
+        self.db.execute("DELETE FROM market_cache WHERE ts<?", (now - 14 * 86400,))
         self.db.commit()
 
     def meta_get(self, k: str) -> str | None:
@@ -1607,7 +1635,269 @@ class Store:
 
 
 # --------------------------------------------------------------------------- #
-# Fair-Share Diversity Picker + Glitch Radar + Candidate Selection
+# Hybrid UAE Market Price Verifier (Local Competitor DBs + Live Search Grounding)
+# --------------------------------------------------------------------------- #
+_TOKEN_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "new", "original", "uae", "version", "edition",
+    "pack", "set", "pcs", "piece", "pieces", "men", "mens", "women", "womens", "kids",
+    "black", "white", "blue", "red", "green", "grey", "gray", "silver", "gold",
+    "من", "مع", "في", "على", "للرجال", "للنساء", "أصلي", "قطعة", "قطع", "عبوة",
+})
+
+
+def _title_tokens(title: str) -> set[str]:
+    norm = clean_text(title).lower().translate(_AR_DIGITS)
+    return {t for t in re.findall(r"[a-z0-9\u0600-\u06ff]{2,}", norm) if t not in _TOKEN_STOPWORDS}
+
+
+def _extract_json_obj(text: str | None) -> dict | None:
+    if not text:
+        return None
+    s = re.sub(r"```(?:json)?", "", text, flags=re.I).replace("```", "").strip()
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(s):
+        if ch == "{":
+            try:
+                obj, _ = dec.raw_decode(s[i:])
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                continue
+    return None
+
+
+def load_local_competitor_index(exclude_db: str, now: float) -> list[dict]:
+    """Layer 1: Safely read Noon / Carrefour SQLite DBs in the same repo (read-only, 0ms, zero blocks)."""
+    excluded = {
+        os.path.abspath(exclude_db),
+        os.path.abspath("deals.db"),
+        os.path.abspath("deals_now.db"),
+        os.path.abspath("deals_eg.db"),
+    }
+    entries: list[dict] = []
+    cutoff = now - 14 * 86400
+
+    for db_file in sorted(glob.glob("*.db")):
+        abs_p = os.path.abspath(db_file)
+        if abs_p in excluded:
+            continue
+        low = os.path.basename(db_file).lower()
+        if "eg" in low or "egypt" in low or "amazon" in low:
+            continue
+        if "noon" in low:
+            store_label = "نون الإمارات"
+        elif "carrefour" in low:
+            store_label = "كارفور الإمارات"
+        else:
+            store_label = os.path.splitext(os.path.basename(db_file))[0]
+
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{abs_p}?mode=ro", uri=True, timeout=3)
+            conn.row_factory = sqlite3.Row
+            tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "products" in tables and "prices" in tables:
+                rows = conn.execute(
+                    """SELECT p.title AS title, pr.price AS price
+                       FROM products p
+                       JOIN (
+                         SELECT key, price, MAX(ts) AS max_ts
+                         FROM prices
+                         WHERE ts >= ?
+                         GROUP BY key
+                       ) pr ON pr.key = p.key
+                       WHERE p.title IS NOT NULL AND pr.price > 0
+                       LIMIT 4000""",
+                    (cutoff,),
+                ).fetchall()
+                for r in rows:
+                    t = clean_text(r["title"])
+                    toks = _title_tokens(t)
+                    if len(toks) >= 2:
+                        entries.append({"store": store_label, "title": t[:130], "price": float(r["price"]), "tokens": toks})
+            elif "products" in tables:
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)").fetchall()}
+                p_col = next((c for c in ("last_price", "price", "last_review_price") if c in cols), None)
+                if "title" in cols and p_col:
+                    rows = conn.execute(
+                        f"SELECT title, {p_col} AS price FROM products WHERE title IS NOT NULL AND {p_col} > 0 LIMIT 4000"
+                    ).fetchall()
+                    for r in rows:
+                        t = clean_text(r["title"])
+                        toks = _title_tokens(t)
+                        if len(toks) >= 2:
+                            entries.append({"store": store_label, "title": t[:130], "price": float(r["price"]), "tokens": toks})
+        except Exception as e:
+            log.debug("Skipped local DB %s: %s", db_file, e)
+        finally:
+            if conn:
+                conn.close()
+
+    if entries:
+        log.info("Loaded %d local competitor prices from sibling repo DBs (Noon/Carrefour).", len(entries))
+    return entries
+
+
+def find_local_competitor_hints(title: str, local_index: list[dict], top_k: int = 3) -> list[dict]:
+    if not local_index:
+        return []
+    q_toks = _title_tokens(title)
+    if len(q_toks) < 2:
+        return []
+    scored = []
+    for item in local_index:
+        overlap = len(q_toks & item["tokens"])
+        if overlap < 3:
+            continue
+        ratio = overlap / min(len(q_toks), len(item["tokens"]))
+        if ratio >= 0.45:
+            scored.append((overlap, ratio, item))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    return [{"store": x[2]["store"], "title": x[2]["title"], "price_aed": x[2]["price"]} for x in scored[:top_k]]
+
+
+def apply_market_comparison(d: Deal, store_name: str, market_price: float | None, note: str, is_urgent: bool) -> None:
+    d.market_store = ""
+    d.market_price = None
+    d.market_diff_aed = None
+    d.market_diff_pct = None
+    d.market_note = ""
+    d.market_overpriced = False
+
+    amz_p = d.effective_price if d.effective_price is not None else d.price
+    if not amz_p or amz_p <= 0 or not market_price or market_price <= 0:
+        return
+
+    max_ratio = 6.0 if is_urgent else 3.2
+    if market_price < amz_p * 0.35 or market_price > amz_p * max_ratio:
+        return
+
+    diff_aed = round(market_price - amz_p, 2)
+    diff_pct = round((diff_aed / market_price) * 100, 1)
+
+    d.market_store = store_name or "سوق الإمارات"
+    d.market_price = round(market_price, 2)
+    d.market_diff_aed = diff_aed
+    d.market_diff_pct = diff_pct
+    d.market_note = clean_text(note)[:90]
+
+    if amz_p > market_price * 1.05:
+        d.market_overpriced = True
+
+
+def verify_market_prices(
+    cfg: Config,
+    store: Store,
+    deals: list[Deal],
+    now: float,
+    local_index: list[dict],
+    urgent_keys: set[str],
+    max_live_calls: int | None = None,
+    client=None,
+) -> int:
+    """Verify deals against Noon & UAE market using 24h cache + Search Grounding. Returns live_calls used."""
+    if not cfg.market_check_enabled or not deals:
+        return 0
+
+    budget = cfg.max_market_checks if max_live_calls is None else max(0, max_live_calls)
+    client = client or genai.Client(api_key=cfg.gemini_api_key)
+    model_name = cfg.market_check_model or cfg.gemini_model
+    live_calls = 0
+    cache_hits = 0
+    matched = 0
+    overpriced_cnt = 0
+    search_disabled = False
+
+    for d in deals:
+        amz_p = d.effective_price if d.effective_price is not None else d.price
+        if not amz_p or amz_p < 25.0:
+            continue
+
+        is_urg = d.key in urgent_keys
+
+        cached = store.market_cache_get(d.key, now, ttl_hours=cfg.market_cache_hours)
+        if cached is not None:
+            cache_hits += 1
+            if cached["confidence"] == "high" and cached["market_price"]:
+                apply_market_comparison(d, cached["store_name"] or "", float(cached["market_price"]), cached["note"] or "", is_urg)
+                if d.market_price:
+                    matched += 1
+                if d.market_overpriced:
+                    overpriced_cnt += 1
+            continue
+
+        if search_disabled or live_calls >= budget:
+            continue
+
+        hints = find_local_competitor_hints(d.title, local_index)
+        hints_block = ""
+        if hints:
+            hints_block = "\nLocal UAE competitor DB hints (verify exact match before using):\n" + json.dumps(hints, ensure_ascii=False)
+
+        cond_label = f"Used/Renewed ({d.condition})" if (d.kind == "warehouse" or d.condition) else "Brand New"
+        prompt = f"""Find the current regular retail price in AED in the UAE for the EXACT same product below, checking Noon UAE (noon.com/uae-en) FIRST, then Carrefour UAE, Sharaf DG, Jumbo, or LuLu UAE.
+
+Product: {d.title}
+Amazon.ae Condition: {cond_label}
+Amazon.ae Price: AED {amz_p:,.2f}{hints_block}
+
+STRICT RULES:
+1. Match MUST be the EXACT same brand, model number, storage/RAM, weight/volume, and pack size.
+2. NEVER match a different capacity (128GB vs 256GB), different pack size (1-pack vs 3-pack), or an accessory instead of the main device.
+3. For Used/Renewed Amazon items, return the Brand New UAE market price so the user sees the real savings vs new.
+4. Return ONLY a valid UAE price in AED (no USD/SAR/EGP).
+5. If you cannot find a confident exact match in UAE stores, set "found": false.
+
+Respond ONLY with this JSON object and nothing else:
+{{"found": true/false, "store": "نون الإمارات"|"كارفور الإمارات"|"شرف دي جي"|"جامبو"|"لولو الإمارات", "price_aed": 0.0, "confidence": "high"|"medium"|"low", "note": "ملاحظة عربية قصيرة أقل من 60 حرف"}}"""
+
+        try:
+            live_calls += 1
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.1,
+                ),
+            )
+            data = _extract_json_obj(getattr(resp, "text", None))
+            if data and data.get("found") and str(data.get("confidence", "")).lower() == "high":
+                m_price = parse_price(data.get("price_aed"))
+                m_store = clean_text(str(data.get("store") or "سوق الإمارات"))[:40]
+                m_note = clean_text(str(data.get("note") or ""))[:90]
+                if m_price and m_price > 0:
+                    apply_market_comparison(d, m_store, m_price, m_note, is_urg)
+                    if not cfg.dry_run:
+                        store.market_cache_set(d.key, now, m_store, m_price if d.market_price else None, "high" if d.market_price else "low", m_note)
+                    if d.market_price:
+                        matched += 1
+                    if d.market_overpriced:
+                        overpriced_cnt += 1
+                elif not cfg.dry_run:
+                    store.market_cache_set(d.key, now, "", None, "none", "")
+            else:
+                if not cfg.dry_run:
+                    store.market_cache_set(d.key, now, "", None, "none", "")
+            time.sleep(0.5)
+        except Exception as e:
+            err_s = str(e).lower()
+            log.warning("Live market check skipped for %s: %s", d.key, e)
+            if any(k in err_s for k in ("not supported", "quota", "429", "403", "permission", "invalid_argument")):
+                log.warning("Disabling live market search for this batch to keep workflow healthy.")
+                search_disabled = True
+
+    if not cfg.dry_run:
+        store.commit()
+    log.info(
+        "UAE Market Verifier -> live_checks: %d | cache_hits: %d | verified_matches: %d | overpriced_filtered: %d",
+        live_calls, cache_hits, matched, overpriced_cnt,
+    )
+    return live_calls
+
+
+# --------------------------------------------------------------------------- #
+# Fair-Share Diversity Picker + Dual Urgent Radar (Glitch + Big Savings)
 # --------------------------------------------------------------------------- #
 def pick_diverse(
     items: list,
@@ -1616,9 +1906,6 @@ def pick_diverse(
     max_per_cat: int = 0,
     allow_overflow_fn=None,
 ) -> list:
-    """Round-robin pick across category buckets so EVERY category gets fair representation.
-    Optional allow_overflow_fn(item) fills unused slots if fewer than `limit` items met max_per_cat.
-    """
     if not items or limit <= 0:
         return []
     buckets: dict[str, list] = {}
@@ -1648,7 +1935,6 @@ def pick_diverse(
                     next_keys.append(k)
         keys = next_keys
 
-    # Pass 2: if diversity cap left unused slots, fill only with high-priority overflow items
     if len(chosen) < limit and allow_overflow_fn is not None:
         soft_cap = max_per_cat + 1 if max_per_cat > 0 else 0
         for item in items:
@@ -1667,58 +1953,88 @@ def pick_diverse(
     return chosen
 
 
-def detect_potential_glitch(d: Deal, cfg: Config) -> tuple[bool, str]:
+def detect_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
+    """Pre-enrichment dual radar: returns ('glitch' | 'big_savings' | '', reason)."""
     if d.price is None or d.price <= 0:
-        return False, ""
+        return "", ""
     if "acceptable" in d.condition.lower():
-        return False, ""
+        return "", ""
 
+    # --- Tier 1: Price Glitch Radar (Extreme Plunge >= 45% or Explicit >= 65%) ---
     if (d.instant_drop_pct or 0) >= cfg.glitch_drop_pct and (d.last_price or 0) >= 35:
-        return True, f"انهيار مفاجئ بنسبة {d.instant_drop_pct:g}% عن آخر رصد (كان AED {d.last_price:,.2f})"
+        return "glitch", f"انهيار مفاجئ بنسبة {d.instant_drop_pct:g}% عن آخر رصد (كان AED {d.last_price:,.2f})"
 
     if d.hist_median and d.db_samples >= 2:
         drop_vs_med = round((1 - d.price / d.hist_median) * 100, 1)
         if drop_vs_med >= cfg.glitch_drop_pct and d.hist_median >= 35:
-            return True, f"انهيار بنسبة {drop_vs_med:g}% عن متوسط سعره بقاعدتنا (AED {d.hist_median:,.2f})"
+            return "glitch", f"انهيار بنسبة {drop_vs_med:g}% عن متوسط سعره بقاعدتنا (AED {d.hist_median:,.2f})"
 
     if (d.year_drop_pct or 0) >= cfg.glitch_drop_pct and (d.year_median or 0) >= 35:
-        return True, f"انهيار بنسبة {d.year_drop_pct:g}% عن متوسطه السنوي (AED {d.year_median:,.2f})"
+        return "glitch", f"انهيار بنسبة {d.year_drop_pct:g}% عن متوسطه السنوي (AED {d.year_median:,.2f})"
 
     if d.has_variant_spread and d.variant_max_price and d.variant_max_price >= 45:
         spread_pct = round((1 - d.price / d.variant_max_price) * 100, 1)
         if spread_pct >= cfg.glitch_drop_pct and has_reputable_brand(d.title):
-            return True, f"فجوة سعرية {spread_pct:g}% بين المقاسات (من AED {d.price:,.2f} مقابل AED {d.variant_max_price:,.2f})"
+            return "glitch", f"فجوة سعرية {spread_pct:g}% بين المقاسات (من AED {d.price:,.2f} مقابل AED {d.variant_max_price:,.2f})"
 
     eff_pct = d.discount_pct or 0
     ref_before = d.old_price or 0
     if eff_pct >= cfg.glitch_explicit_pct and ref_before >= 100:
-        return True, f"خصم استثنائي {eff_pct:g}% (من AED {ref_before:,.2f} إلى AED {d.price:,.2f})"
+        return "glitch", f"خصم استثنائي {eff_pct:g}% (من AED {ref_before:,.2f} إلى AED {d.price:,.2f})"
 
-    return False, ""
+    # --- Tier 2: Big-Savings Radar (>=35% DB drop OR >=25% DB drop with >=500 AED saved) ---
+    if d.last_price and d.last_price > d.price:
+        saved_last = round(d.last_price - d.price, 2)
+        if (d.instant_drop_pct or 0) >= cfg.savings_radar_drop_pct and d.last_price >= 50:
+            return "big_savings", f"انخفاض ضخم {d.instant_drop_pct:g}% عن آخر رصد — توفير AED {saved_last:,.2f}"
+        if (d.instant_drop_pct or 0) >= cfg.savings_radar_min_drop_pct and saved_last >= cfg.savings_radar_min_aed:
+            return "big_savings", f"توفير فوري ضخم AED {saved_last:,.2f} (-{d.instant_drop_pct:g}%) عن آخر رصد"
+
+    if d.hist_median and d.db_samples >= 2 and d.hist_median > d.price:
+        drop_vs_med = round((1 - d.price / d.hist_median) * 100, 1)
+        saved_med = round(d.hist_median - d.price, 2)
+        if drop_vs_med >= cfg.savings_radar_drop_pct and d.hist_median >= 50:
+            return "big_savings", f"انخفاض {drop_vs_med:g}% عن متوسط 30 يوم — توفير AED {saved_med:,.2f}"
+        if drop_vs_med >= cfg.savings_radar_min_drop_pct and saved_med >= cfg.savings_radar_min_aed:
+            return "big_savings", f"توفير ضخم AED {saved_med:,.2f} (-{drop_vs_med:g}%) عن متوسط 30 يوم"
+
+    if d.year_median and d.year_median > d.price:
+        saved_yr = round(d.year_median - d.price, 2)
+        if (d.year_drop_pct or 0) >= cfg.savings_radar_drop_pct and d.year_median >= 50:
+            return "big_savings", f"انخفاض {d.year_drop_pct:g}% عن المتوسط السنوي — توفير AED {saved_yr:,.2f}"
+        if (d.year_drop_pct or 0) >= cfg.savings_radar_min_drop_pct and saved_yr >= cfg.savings_radar_min_aed:
+            return "big_savings", f"توفير ضخم AED {saved_yr:,.2f} (-{d.year_drop_pct:g}%) عن المتوسط السنوي"
+
+    if eff_pct >= 30.0 and ref_before > d.price and (ref_before - d.price) >= cfg.savings_radar_min_aed:
+        return "big_savings", f"توفير كبير AED {(ref_before - d.price):,.2f} (-{eff_pct:g}%) بانتظار التحقق"
+
+    return "", ""
 
 
-def confirm_price_glitch(d: Deal, cfg: Config) -> tuple[bool, str]:
+def confirm_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
+    """Post-enrichment strict verification for BOTH Price Glitch Radar & Big-Savings Radar."""
     if d.price is None or d.price <= 0:
-        return False, ""
+        return "", ""
     if d.in_stock is False:
-        return False, ""
+        return "", ""
     if "acceptable" in d.condition.lower():
-        return False, ""
+        return "", ""
     if d.rating is not None and d.rating < 3.6 and (d.reviews_count or 0) >= 10:
-        return False, ""
+        return "", ""
     if cfg.amazon_only and d.kind != "warehouse" and d.sold_by_amazon is False:
-        return False, ""
+        return "", ""
 
+    # --- Tier 1: Price Glitch Radar (🚨🚨) ---
     if (d.instant_drop_pct or 0) >= cfg.glitch_drop_pct and (d.last_price or 0) >= 35:
-        return True, f"انهيار موثّق بنسبة {d.instant_drop_pct:g}% عن آخر رصد (كان AED {d.last_price:,.2f})"
+        return "glitch", f"انهيار موثّق بنسبة {d.instant_drop_pct:g}% عن آخر رصد (كان AED {d.last_price:,.2f})"
 
     if d.hist_median and d.db_samples >= 2:
         drop_vs_med = round((1 - d.price / d.hist_median) * 100, 1)
         if drop_vs_med >= cfg.glitch_drop_pct and d.hist_median >= 35:
-            return True, f"انهيار موثّق بنسبة {drop_vs_med:g}% عن متوسط 30 يوم (AED {d.hist_median:,.2f})"
+            return "glitch", f"انهيار موثّق بنسبة {drop_vs_med:g}% عن متوسط 30 يوم (AED {d.hist_median:,.2f})"
 
     if (d.year_drop_pct or 0) >= cfg.glitch_drop_pct and (d.year_median or 0) >= 35:
-        return True, f"انهيار موثّق بنسبة {d.year_drop_pct:g}% عن المتوسط السنوي (AED {d.year_median:,.2f})"
+        return "glitch", f"انهيار موثّق بنسبة {d.year_drop_pct:g}% عن المتوسط السنوي (AED {d.year_median:,.2f})"
 
     if (
         d.cheapest_variant
@@ -1726,7 +2042,7 @@ def confirm_price_glitch(d: Deal, cfg: Config) -> tuple[bool, str]:
         and (d.variant_sibling_price or 0) >= 45
         and (has_reputable_brand(d.title) or (d.rating or 0) >= 4.0)
     ):
-        return True, (
+        return "glitch", (
             f"لقطة مقاس مخفية ({d.cheapest_variant}): أرخص بنسبة {d.variant_drop_pct:g}% "
             f"من باقي المقاسات (AED {d.variant_sibling_price:,.2f})"
         )
@@ -1734,16 +2050,56 @@ def confirm_price_glitch(d: Deal, cfg: Config) -> tuple[bool, str]:
     eff_pct = d.discount_pct or 0
     ref_before = d.old_price or 0
     trusted_listing = (d.sold_by_amazon is True) or (
-        (d.rating or 0) >= 4.0 and (d.reviews_count or 0) >= 20
+        (d.rating or 0) >= 4.0 and (d.reviews_count or 0) >= 15
     )
     if eff_pct >= cfg.glitch_explicit_pct and ref_before >= 100 and trusted_listing:
-        return True, f"خصم استثنائي موثّق {eff_pct:g}% (توفير AED {(ref_before - d.price):,.2f})"
+        return "glitch", f"خصم استثنائي موثّق {eff_pct:g}% (توفير AED {(ref_before - d.price):,.2f})"
 
-    return False, ""
+    # --- Tier 2: Big-Savings Radar (💥💰⚡) ---
+    if d.last_price and d.last_price > d.price:
+        saved_last = round(d.last_price - d.price, 2)
+        if (d.instant_drop_pct or 0) >= cfg.savings_radar_drop_pct and d.last_price >= 50:
+            return "big_savings", f"انخفاض قوي موثّق {d.instant_drop_pct:g}% عن آخر رصد — توفير فوري AED {saved_last:,.2f}"
+        if (d.instant_drop_pct or 0) >= cfg.savings_radar_min_drop_pct and saved_last >= cfg.savings_radar_min_aed:
+            return "big_savings", f"توفير نقدي ضخم AED {saved_last:,.2f} (-{d.instant_drop_pct:g}%) عن آخر رصد (كان AED {d.last_price:,.2f})"
+
+    if d.hist_median and d.db_samples >= 2 and d.hist_median > d.price:
+        drop_vs_med = round((1 - d.price / d.hist_median) * 100, 1)
+        saved_med = round(d.hist_median - d.price, 2)
+        if drop_vs_med >= cfg.savings_radar_drop_pct and d.hist_median >= 50:
+            return "big_savings", f"أقل من متوسط 30 يوم بـ {drop_vs_med:g}% — توفير فوري AED {saved_med:,.2f}"
+        if drop_vs_med >= cfg.savings_radar_min_drop_pct and saved_med >= cfg.savings_radar_min_aed:
+            return "big_savings", f"توفير نقدي ضخم AED {saved_med:,.2f} (-{drop_vs_med:g}%) عن متوسط 30 يوم"
+
+    if d.year_median and d.year_median > d.price:
+        saved_yr = round(d.year_median - d.price, 2)
+        if (d.year_drop_pct or 0) >= cfg.savings_radar_drop_pct and d.year_median >= 50:
+            return "big_savings", f"أقل من المتوسط السنوي بـ {d.year_drop_pct:g}% — توفير فوري AED {saved_yr:,.2f}"
+        if (d.year_drop_pct or 0) >= cfg.savings_radar_min_drop_pct and saved_yr >= cfg.savings_radar_min_aed:
+            return "big_savings", f"توفير نقدي ضخم AED {saved_yr:,.2f} (-{d.year_drop_pct:g}%) عن المتوسط السنوي"
+
+    if (
+        d.cheapest_variant
+        and (d.variant_drop_pct or 0) >= cfg.savings_radar_drop_pct
+        and d.variant_sibling_price
+        and (d.variant_sibling_price - d.price) >= 250.0
+        and has_reputable_brand(d.title)
+    ):
+        return "big_savings", (
+            f"توفير كبير على مقاس/لون ({d.cheapest_variant}): أقل بـ AED {(d.variant_sibling_price - d.price):,.2f} "
+            f"(-{d.variant_drop_pct:g}%) عن باقي الخيارات"
+        )
+
+    # First-seen or DB-supported high-ticket explicit drop (>=30% & >=500 AED saved on trusted listing)
+    if eff_pct >= 30.0 and ref_before > d.price and (ref_before - d.price) >= cfg.savings_radar_min_aed and trusted_listing:
+        db_contradicts = d.db_samples >= 2 and d.year_median is not None and d.price > d.year_median * 0.85
+        if not db_contradicts:
+            return "big_savings", f"توفير فوري كبير AED {(ref_before - d.price):,.2f} (-{eff_pct:g}%) على سعر موثّق"
+
+    return "", ""
 
 
 def is_value_gem_candidate(d: Deal, cfg: Config) -> bool:
-    """Admits high-value / low-price branded or top-rated items across ALL categories even with 0% badge."""
     if d.price is None or d.price < 15.0:
         return False
     if cfg.amazon_only and d.kind != "warehouse" and d.sold_by_amazon is False:
@@ -1758,20 +2114,15 @@ def is_value_gem_candidate(d: Deal, cfg: Config) -> bool:
 
     if d.kind == "under_100" and d.price <= 100.0 and (branded or strong_rating):
         return True
-
     if d.kind == "fashion_clearance" and branded and (d.price <= 160.0 or d.has_variant_spread):
         return True
-
     if d.category in ("tech", "tv_gaming", "coffee_grocery", "home_cleaning", "bikes_books", "global_store"):
         if branded or strong_rating:
             return True
-
     if d.has_variant_spread and branded:
         return True
-
     if 15.0 <= d.price <= 250.0 and (branded or strong_rating):
         return True
-
     return False
 
 
@@ -1863,7 +2214,6 @@ def is_candidate(d: Deal, cfg: Config) -> bool:
 
 
 def should_review(prev, d: Deal, now: float, cfg: Config) -> bool:
-    """Strict anti-duplicate rule: NEVER repeat an alerted deal unless price drops below last alerted price."""
     if prev is None or prev["last_review_ts"] is None:
         return True
 
@@ -1890,7 +2240,6 @@ def should_review(prev, d: Deal, now: float, cfg: Config) -> bool:
 
 
 def candidate_priority(d: Deal) -> float:
-    """Balanced intra-category priority (cross-category fairness is enforced by pick_diverse)."""
     score = max(
         (d.instant_drop_pct or 0) * 1.6,
         (d.hist_drop_pct or 0) * 1.5,
@@ -1899,7 +2248,9 @@ def candidate_priority(d: Deal) -> float:
         (d.savings_pct or 0) * 1.15,
         (d.discount_pct or 0) * 1.0,
     )
-    if d.is_potential_glitch:
+    if d.radar_kind == "glitch":
+        score += 600
+    elif d.radar_kind == "big_savings" or d.is_potential_glitch:
         score += 500
     if d.is_all_time_low:
         score += 18
@@ -2458,6 +2809,7 @@ def analyze_variants(d: Deal, raw_variants: list[dict], cfg: Config) -> None:
 
     if var_drop >= cfg.glitch_drop_pct and sibling_med >= 45:
         d.is_potential_glitch = True
+        d.radar_kind = "glitch"
         d.glitch_reason = (
             f"لقطة مقاس مخفية ({d.cheapest_variant}): أرخص بنسبة {var_drop:g}% "
             f"من باقي المقاسات (AED {sibling_med:,.2f})"
@@ -2465,11 +2817,10 @@ def analyze_variants(d: Deal, raw_variants: list[dict], cfg: Config) -> None:
 
 
 def enrich_candidates(context, candidates: list[Deal], snapshots: dict[str, dict], cfg: Config) -> None:
-    """Visit /dp/ASIN fairly across categories (glitches always first, then Round-Robin across buckets)."""
-    glitches = [d for d in candidates if d.is_potential_glitch]
+    urgent = [d for d in candidates if d.is_potential_glitch]
     others = [d for d in candidates if not d.is_potential_glitch]
-    rem = max(0, cfg.max_enrich_items - len(glitches))
-    to_enrich = glitches[: cfg.max_enrich_items] + pick_diverse(others, rem, cat_fn=lambda d: d.category)
+    rem = max(0, cfg.max_enrich_items - len(urgent))
+    to_enrich = urgent[: cfg.max_enrich_items] + pick_diverse(others, rem, cat_fn=lambda d: d.category)
     if not to_enrich:
         return
 
@@ -2725,7 +3076,7 @@ def review_with_ai(cfg: Config, deals: list[Deal], client=None) -> tuple[dict[in
 
 
 # --------------------------------------------------------------------------- #
-# Telegram Formatting (Category Icons + Real Price + Bank Line + Snapshots)
+# Telegram Formatting (Distinct Logos for Glitch vs Big-Savings Radar)
 # --------------------------------------------------------------------------- #
 CATEGORY_ICONS = {
     "tech": "💻",
@@ -2796,6 +3147,29 @@ def format_bank_line(d: Deal) -> str:
     return f"💳 عرض بنك إضافي ({label}): {esc(d.bank_promo[:110])}{code_txt}"
 
 
+def format_market_line(d: Deal) -> str:
+    if not d.market_price or not d.market_store:
+        return ""
+    esc = html.escape
+    store_lbl = esc(d.market_store)
+    is_used = d.kind == "warehouse" or bool(d.condition)
+    prefix = f"⚖️ مقارنة بسعر الجديد ({store_lbl})" if is_used else f"⚖️ مقارنة بالسوق ({store_lbl})"
+
+    if d.market_diff_aed is not None and d.market_diff_pct is not None:
+        if d.market_diff_pct >= 4.0 and d.market_diff_aed >= 3.0:
+            return (
+                f"{prefix}: AED {d.market_price:,.2f} ← "
+                f"<b>أمازون أرخص بـ AED {d.market_diff_aed:,.2f} (-{d.market_diff_pct:g}%)</b> ✅"
+            )
+        if d.market_diff_pct <= -4.0:
+            return (
+                f"{prefix}: AED {d.market_price:,.2f} ← "
+                f"⚠️ أمازون أغلى بـ AED {abs(d.market_diff_aed):,.2f}"
+            )
+        return f"{prefix}: قريب من سعر السوق (AED {d.market_price:,.2f})"
+    return f"{prefix}: AED {d.market_price:,.2f}"
+
+
 def format_snapshot_lines(d: Deal, now: float) -> list[str]:
     lines: list[str] = []
     if d.last_price is not None and d.price is not None:
@@ -2842,12 +3216,14 @@ def format_snapshot_lines(d: Deal, now: float) -> list[str]:
     return lines
 
 
-def format_message(d: Deal, v: Verdict | None, cfg: Config, now: float, is_glitch: bool = False) -> str:
+def format_message(d: Deal, v: Verdict | None, cfg: Config, now: float, radar_kind: str = "") -> str:
     esc = html.escape
     icon = CATEGORY_ICONS.get(d.category, "🎯")
     tag = v.tag if v else "deal"
-    if is_glitch:
+    if radar_kind == "glitch":
         header = f"🚨🚨 <b>رادار غلطة التسعير (Price Glitch)</b>\n{icon} {esc(d.source)}"
+    elif radar_kind == "big_savings":
+        header = f"💥💰⚡ <b>رادار التوفير الضخم (توفير فوري كبير)</b>\n{icon} {esc(d.source)}"
     elif tag == "resale_steal":
         header = f"{icon}💎🔥 <b>لقطة سوق</b> — {esc(d.source)}"
     elif tag == "value_gem":
@@ -2893,6 +3269,10 @@ def format_message(d: Deal, v: Verdict | None, cfg: Config, now: float, is_glitc
     if b_line:
         lines.append(b_line)
 
+    m_line = format_market_line(d)
+    if m_line:
+        lines.append(m_line)
+
     lines.extend(format_snapshot_lines(d, now))
 
     s_line = seller_line(d)
@@ -2904,14 +3284,17 @@ def format_message(d: Deal, v: Verdict | None, cfg: Config, now: float, is_glitc
     if d.condition:
         lines.append(f"🔧 الحالة: {esc(d.condition)}")
 
-    if is_glitch and d.glitch_reason:
-        lines.append(f"⚡ سبب تنبيه الرادار: <b>{esc(d.glitch_reason)}</b>")
+    if radar_kind and d.glitch_reason:
+        lbl = "⚡ سبب تنبيه الرادار" if radar_kind == "glitch" else "💰 رصد رادار التوفير"
+        lines.append(f"{lbl}: <b>{esc(d.glitch_reason)}</b>")
     elif v:
         lines.append(f"🤖 ({v.score}/10): {esc(v.reason)}")
 
     link = with_affiliate(d.url, cfg.affiliate_tag)
-    if is_glitch:
+    if radar_kind == "glitch":
         cta = "⚡ افتح المنتج فوراً قبل تعديل السعر"
+    elif radar_kind == "big_savings":
+        cta = "💥 الحق اللقطة فوراً قبل انتهاء الكمية"
     elif d.kind == "coupons" or d.coupon:
         cta = "اضغط هنا لتفعيل الكوبون والشراء"
     else:
@@ -2945,6 +3328,8 @@ def format_digest_chunks(
                 price_line += f" | خصم {d.discount_pct:g}%"
 
         tags = []
+        if d.market_price and d.market_store and (d.market_diff_pct or 0) >= 4:
+            tags.append(f"⚖️ {esc(d.market_store)} AED {d.market_price:,.2f} (-{d.market_diff_pct:g}%)")
         if d.cheapest_variant and d.variant_drop_pct:
             tags.append(f"📏 {esc(d.cheapest_variant)} (-{d.variant_drop_pct:g}%)")
         if d.coupon:
@@ -3048,8 +3433,8 @@ class Telegram:
                 return True
         return self.send_text(text)
 
-    def send_deal(self, d: Deal, v: Verdict | None, now: float, is_glitch: bool = False) -> bool:
-        return self.send_photo_or_text(format_message(d, v, self.cfg, now, is_glitch=is_glitch), d.image)
+    def send_deal(self, d: Deal, v: Verdict | None, now: float, radar_kind: str = "") -> bool:
+        return self.send_photo_or_text(format_message(d, v, self.cfg, now, radar_kind=radar_kind), d.image)
 
 
 # --------------------------------------------------------------------------- #
@@ -3255,7 +3640,7 @@ def run(cfg: Config, debug: bool = False) -> int:
 
                 now = time.time()
 
-                skip_no_price = skip_filter = skip_db_lock = potential_glitches = 0
+                skip_no_price = skip_filter = skip_db_lock = potential_radar = 0
                 for d in deals:
                     prev = store.get(d.key)
                     prev_records[d.key] = prev
@@ -3263,11 +3648,12 @@ def run(cfg: Config, debug: bool = False) -> int:
                     snapshots[d.key] = snap
 
                     apply_snapshot_stats(d, snap, cfg)
-                    is_g, g_reason = detect_potential_glitch(d, cfg)
-                    if is_g:
+                    r_kind, r_reason = detect_radar_signal(d, cfg)
+                    if r_kind:
                         d.is_potential_glitch = True
-                        d.glitch_reason = g_reason
-                        potential_glitches += 1
+                        d.radar_kind = r_kind
+                        d.glitch_reason = r_reason
+                        potential_radar += 1
 
                     store.record_price(d, now)
                     if d.price is None:
@@ -3287,25 +3673,24 @@ def run(cfg: Config, debug: bool = False) -> int:
                         skip_filter += 1
                 store.commit()
 
-                # Fair-share selection across categories for BOTH value gems and deal candidates
                 gem_candidates.sort(key=value_gem_priority, reverse=True)
                 selected_gems = pick_diverse(gem_candidates, cfg.max_value_gems, cat_fn=lambda d: d.category)
 
-                glitches_pre = [d for d in candidates if d.is_potential_glitch]
+                radar_pre = [d for d in candidates if d.is_potential_glitch]
                 normal_pre = [d for d in candidates if not d.is_potential_glitch]
                 normal_pre.sort(key=candidate_priority, reverse=True)
-                normal_cap = max(30, cfg.max_ai_items - len(selected_gems) - len(glitches_pre))
+                normal_cap = max(30, cfg.max_ai_items - len(selected_gems) - len(radar_pre))
                 selected_normal = pick_diverse(normal_pre, normal_cap, cat_fn=lambda d: d.category)
 
-                candidates = glitches_pre + selected_normal + selected_gems
+                candidates = radar_pre + selected_normal + selected_gems
                 candidates.sort(key=candidate_priority, reverse=True)
 
                 cat_summary: dict[str, int] = {}
                 for d in candidates:
                     cat_summary[d.category] = cat_summary.get(d.category, 0) + 1
                 log.info(
-                    "Snapshot & Fair-Share -> total: %d | cands: %d (gems: %d, glitches: %d) | no_price: %d | skipped: %d | db_locked: %d",
-                    len(deals), len(candidates), len(selected_gems), potential_glitches, skip_no_price, skip_filter, skip_db_lock,
+                    "Snapshot & Fair-Share -> total: %d | cands: %d (gems: %d, radar: %d) | no_price: %d | skipped: %d | db_locked: %d",
+                    len(deals), len(candidates), len(selected_gems), potential_radar, skip_no_price, skip_filter, skip_db_lock,
                 )
                 log.info("Category breakdown entering review: %s", cat_summary)
 
@@ -3340,85 +3725,154 @@ def run(cfg: Config, debug: bool = False) -> int:
             log.warning("Some pages failed: %s", failed)
 
         if not candidates:
-            log.info("Done: 0 glitch alerts, 0 deal alerts, %d watchlist alerts sent", watch_sent)
+            log.info("Done: 0 radar alerts, 0 deal alerts, %d watchlist alerts sent", watch_sent)
             return 0
 
+        ai_client = genai.Client(api_key=cfg.gemini_api_key)
+        local_competitor_index = load_local_competitor_index(cfg.db_path, now) if cfg.market_check_enabled else []
+
         # ------------------------------------------------------------------ #
-        # Phase 1: Price Glitch & Hidden Size-Steal Radar (Bypass Queue)
+        # Phase 1: Urgent Dual Radar (Glitch 🚨🚨 + Big Savings 💥💰⚡)
+        # Dispatched IMMEDIATELY before Gemini reviews regular deals!
         # ------------------------------------------------------------------ #
-        confirmed_glitches: list[Deal] = []
+        confirmed_radar: list[Deal] = []
         regular_candidates: list[Deal] = []
         for d in candidates:
             prev = prev_records.get(d.key)
             if not should_review(prev, d, now, cfg):
                 continue
-            ok_glitch, verified_reason = confirm_price_glitch(d, cfg)
-            if ok_glitch:
+            r_kind, verified_reason = confirm_radar_signal(d, cfg)
+            if r_kind:
                 d.is_potential_glitch = True
+                d.radar_kind = r_kind
                 d.glitch_reason = verified_reason
-                confirmed_glitches.append(d)
+                confirmed_radar.append(d)
             else:
                 d.is_potential_glitch = False
+                d.radar_kind = ""
                 if is_candidate(d, cfg) or d.is_value_gem_candidate or (d.variant_drop_pct or 0) >= 25:
                     regular_candidates.append(d)
 
-        confirmed_glitches = pick_diverse(
-            confirmed_glitches, cfg.max_glitch_alerts, cat_fn=lambda d: d.category, max_per_cat=2
+        confirmed_radar.sort(
+            key=lambda d: (
+                0 if d.radar_kind == "glitch" else 1,
+                -(d.savings_aed or 0),
+                -candidate_priority(d),
+            )
         )
+        confirmed_radar = pick_diverse(
+            confirmed_radar, cfg.max_glitch_alerts, cat_fn=lambda d: d.category, max_per_cat=2
+        )
+
+        radar_keys = {d.key for d in confirmed_radar}
+        used_market_calls = 0
+        if cfg.market_check_enabled and confirmed_radar:
+            used_market_calls = verify_market_prices(
+                cfg,
+                store,
+                confirmed_radar,
+                now,
+                local_competitor_index,
+                radar_keys,
+                max_live_calls=cfg.max_market_checks,
+                client=ai_client,
+            )
+
         sent_glitches = 0
-        glitch_keys: set[str] = set()
-        for d in confirmed_glitches:
-            if tg.send_deal(d, None, now, is_glitch=True):
-                sent_glitches += 1
-                glitch_keys.add(d.key)
+        sent_big_savings = 0
+        suppressed_keys: set[str] = set()
+        for d in confirmed_radar:
+            if cfg.drop_if_overpriced and d.market_overpriced:
+                log.info(
+                    "Fake-Deal Shield suppressed %s %s (Amazon AED %.2f > %s AED %.2f)",
+                    d.radar_kind, d.key, d.effective_price or d.price or 0, d.market_store, d.market_price or 0,
+                )
+                suppressed_keys.add(d.key)
+                if not cfg.dry_run:
+                    store.mark_reviewed(d.key, d.effective_price or d.price, now)
+                continue
+            if tg.send_deal(d, None, now, radar_kind=d.radar_kind):
+                if d.radar_kind == "glitch":
+                    sent_glitches += 1
+                else:
+                    sent_big_savings += 1
                 if not cfg.dry_run:
                     alerted_price = d.effective_price if d.effective_price is not None else d.price
                     store.mark_alerted(d.key, alerted_price, now)
                     store.commit()
-            time.sleep(1.1)
+            time.sleep(1.0)
 
-        if sent_glitches:
-            log.info("Price Glitch Radar: sent %d urgent verified glitch/size-steal alerts!", sent_glitches)
+        if sent_glitches or sent_big_savings:
+            log.info(
+                "Urgent Radar dispatched immediately -> glitches: %d | big_savings: %d",
+                sent_glitches, sent_big_savings,
+            )
 
         # ------------------------------------------------------------------ #
-        # Phase 2: Gemini Multi-Category Trader Review (Fair-Share Alerts)
+        # Phase 2: Gemini Multi-Category Trader Review
         # ------------------------------------------------------------------ #
-        regular_candidates = [d for d in regular_candidates if d.key not in glitch_keys]
+        regular_candidates = [d for d in regular_candidates if d.key not in radar_keys]
         log.info("Scraped %d products, %d diverse candidates for AI Trader review", len(deals), len(regular_candidates))
-        if not regular_candidates:
-            log.info("Done: %d glitch alerts, 0 deal alerts, %d watchlist alerts sent", sent_glitches, watch_sent)
-            return 0
 
-        approved_by_id, reviewed_ids = review_with_ai(cfg, regular_candidates)
-        approved = sorted(
-            ((d, approved_by_id[d.id]) for d in regular_candidates if d.id in approved_by_id),
-            key=lambda dv: (
-                -(2 if dv[1].tag == "resale_steal" else (1 if dv[1].tag == "value_gem" else 0)),
-                -dv[1].score,
-                -candidate_priority(dv[0]),
-            ),
-        )
-        log.info("Approved %d of %d candidates", len(approved), len(reviewed_ids))
+        approved: list[tuple[Deal, Verdict]] = []
+        reviewed_ids: set[int] = set()
+        if regular_candidates:
+            approved_by_id, reviewed_ids = review_with_ai(cfg, regular_candidates, client=ai_client)
+            approved = sorted(
+                ((d, approved_by_id[d.id]) for d in regular_candidates if d.id in approved_by_id),
+                key=lambda dv: (
+                    -(2 if dv[1].tag == "resale_steal" else (1 if dv[1].tag == "value_gem" else 0)),
+                    -dv[1].score,
+                    -candidate_priority(dv[0]),
+                ),
+            )
+            log.info("Approved %d of %d candidates", len(approved), len(reviewed_ids))
 
         hot_pool = [(d, v) for d, v in approved if v.score >= cfg.hot_ai_score]
         good_pool = [(d, v) for d, v in approved if cfg.min_ai_score <= v.score < cfg.hot_ai_score]
-
         if not cfg.send_digest:
             hot_pool = approved
             good_pool = []
 
-        # Diverse Hot Alerts: max 2 per category first, overflow only for 8+/10 steals
-        selected_hot = pick_diverse(
+        hot_shortlist = pick_diverse(
             hot_pool,
-            cfg.max_alerts_per_run,
+            cfg.max_alerts_per_run + 4,
             cat_fn=lambda dv: dv[0].category,
             max_per_cat=cfg.max_per_category_hot,
             allow_overflow_fn=lambda dv: dv[1].score >= 8,
         )
+
+        # ------------------------------------------------------------------ #
+        # Phase 3: Hybrid UAE Market Check on Hot Shortlist + Send Deals
+        # ------------------------------------------------------------------ #
+        rem_market_budget = max(0, cfg.max_market_checks - used_market_calls)
+        if cfg.market_check_enabled and hot_shortlist:
+            verify_market_prices(
+                cfg,
+                store,
+                [d for d, _ in hot_shortlist],
+                now,
+                local_competitor_index,
+                set(),
+                max_live_calls=rem_market_budget,
+                client=ai_client,
+            )
+
         sent_hot = 0
         sent_hot_keys: set[str] = set()
-        for d, v in selected_hot:
-            if tg.send_deal(d, v, now, is_glitch=False):
+        for d, v in hot_shortlist:
+            if sent_hot >= cfg.max_alerts_per_run:
+                break
+            if cfg.drop_if_overpriced and d.market_overpriced:
+                log.info(
+                    "Fake-Deal Shield suppressed hot deal %s (Amazon AED %.2f > %s AED %.2f)",
+                    d.key, d.effective_price or d.price or 0, d.market_store, d.market_price or 0,
+                )
+                suppressed_keys.add(d.key)
+                if not cfg.dry_run:
+                    store.mark_reviewed(d.key, d.effective_price or d.price, now)
+                continue
+            if tg.send_deal(d, v, now, radar_kind=""):
                 sent_hot += 1
                 sent_hot_keys.add(d.key)
                 if not cfg.dry_run:
@@ -3427,9 +3881,13 @@ def run(cfg: Config, debug: bool = False) -> int:
                     store.commit()
             time.sleep(1.1)
 
-        # Any leftover hot deals that were capped for diversity smoothly roll into the digest instead of being lost
-        leftover_hot = [(d, v) for d, v in hot_pool if d.key not in sent_hot_keys]
-        digest_source = leftover_hot + good_pool
+        leftover_hot = [
+            (d, v) for d, v in hot_pool
+            if d.key not in sent_hot_keys and d.key not in suppressed_keys
+        ]
+        digest_source = leftover_hot + [
+            (d, v) for d, v in good_pool if d.key not in suppressed_keys
+        ]
         digest_batch = pick_diverse(
             digest_source,
             cfg.max_digest_items,
@@ -3459,8 +3917,8 @@ def run(cfg: Config, debug: bool = False) -> int:
             store.commit()
 
         log.info(
-            "Done: %d glitch alerts, %d hot alerts, %d digest deals, %d watchlist alerts sent",
-            sent_glitches, sent_hot, sent_digest, watch_sent,
+            "Done: %d glitch alerts, %d big-savings alerts, %d hot alerts, %d digest deals, %d watchlist alerts (%d suppressed)",
+            sent_glitches, sent_big_savings, sent_hot, sent_digest, watch_sent, len(suppressed_keys),
         )
         return 0
     finally:
