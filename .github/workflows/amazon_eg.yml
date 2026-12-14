@@ -1,0 +1,78 @@
+name: Amazon EG Deals Hunter
+
+on:
+  schedule:
+    - cron: '25,55 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: amazon-eg-hunter
+  cancel-in-progress: false
+
+jobs:
+  hunt-eg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install playwright google-genai pydantic requests
+          playwright install chromium
+
+      - name: Run Amazon EG Hunter
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHAT_ID_EG: ${{ secrets.TELEGRAM_CHAT_ID_EG }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          MARKET_CHECK_MODEL: ${{ vars.MARKET_CHECK_MODEL }}
+          WATCHLIST_URL_EG: ${{ vars.WATCHLIST_URL_EG }}
+          EG_AMAZON_ONLY: ${{ vars.EG_AMAZON_ONLY }}
+          EG_MIN_DISCOUNT: ${{ vars.EG_MIN_DISCOUNT }}
+          EG_MIN_AI_SCORE: ${{ vars.EG_MIN_AI_SCORE }}
+          EG_HOT_AI_SCORE: ${{ vars.EG_HOT_AI_SCORE }}
+          EG_MAX_ALERTS: ${{ vars.EG_MAX_ALERTS }}
+          EG_MAX_DIGEST: ${{ vars.EG_MAX_DIGEST }}
+        run: python amazon_eg_deals_hunter.py
+
+      - name: Save updated deals_eg.db
+        if: always()
+        run: |
+          if [ ! -f deals_eg.db ]; then
+            echo "deals_eg.db not found, skipping."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          cp deals_eg.db /tmp/deals_eg.db
+          for i in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            cp /tmp/deals_eg.db deals_eg.db
+            if [ -z "$(git status --porcelain deals_eg.db)" ]; then
+              echo "No changes in deals_eg.db"
+              exit 0
+            fi
+            git add -f deals_eg.db
+            git commit -m "Update deals_eg.db [skip ci]"
+            if git push origin HEAD:main; then
+              echo "Saved deals_eg.db successfully."
+              exit 0
+            fi
+            echo "Push conflict (attempt $i), retrying..."
+            sleep $((i * 2))
+          done
+          exit 1
