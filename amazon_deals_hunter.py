@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """
-Amazon.ae Smart Deal Hunter — Multi-Category Fair-Share + Big-Savings & Glitch Radar + UAE Market Verifier
+Amazon.ae Full-Tree Smart Deal Hunter — All 22 Departments + Dynamic Sub-Node Tree + Zero-Delay Dual Radar
 ==========================================================================================================
 Pipeline:
-1. Stratified Multi-Category Exploration (guarantees diversity on EVERY run):
-   - Core Always-On: Amazon Outlet, Today's Deals, Coupons, High-Value Warehouse (>80-100 AED).
-   - 8 Stratified Rotating Tracks (1 target from EACH track every run):
-     [Tech] | [TVs & Gaming] | [Home, Cleaning & Shower Gel] | [Under 100 AED Gems] |
-     [Global Store] | [Coffee Beans & Grocery] | [Women's, Kids' & Men's Fashion] | [Bikes, Books & Baby]
-2. Scrape personal public Amazon.ae Wishlist (WATCHLIST_URL) for instant price/stock alerts.
-3. Save price snapshots in SQLite (deals.db) and compare against last-seen price, 30d/365d medians & min/max.
-4. Fair-Share Round-Robin Selection across all category buckets for Enrichment, AI Review & Telegram Alerts.
-5. Variant/Size Arbitrage Scanner on /dp/ASIN + strict separation of standard coupons vs. bank/installment offers.
-6. Dual Urgent Radar (Sent IMMEDIATELY before AI queue, with distinct logos in the same channel):
-   - 🚨🚨 Price Glitch Radar: >=45% DB/variant drop or >=65% verified explicit discount.
-   - 💥💰⚡ Big-Savings Radar: >=35% DB drop, OR >=25% DB drop with >=500 AED saved, OR >=30% & >=500 AED trusted drop.
-7. Hybrid UAE Market Price Verifier (Local Noon/Carrefour DBs + Live Search Grounding, 24h cache + Fake-Deal Shield).
-8. Two-tier Telegram alerts (Hot individual alerts + Clean Digest, strictly no repeats).
+1. Dynamic Sub-Category Tree Discovery (stored in SQLite `category_nodes`):
+   - Crawls /gp/site-directory once every TREE_REFRESH_DAYS (7d) to seed Amazon.ae's Browse Node tree.
+   - Opportunistically harvests deeper sub-category Node IDs from sidebar refinements on every /s? page (0 extra loads).
+   - Rotates through discovered sub-nodes across 3 price/sort bands to bypass Amazon's 7-page search limit.
+2. Full Marketplace Coverage (Rolling Stratified Architecture — zero timeouts, zero monotony):
+   - Always-On Core Hubs (4): Outlet, Coupons, Today's Deals, Warehouse (>80 AED).
+   - Rotating Special Storefronts (2/run): Amazon Bazaar, Amazon Renewed, Subscribe & Save, Warehouse Hub,
+     Kindle & Devices, Global Store (all key depts), Sitewide Best Sellers / New Releases / Movers / Most Wished For.
+   - All 22 Official Search Indexes grouped into 7 Stratified Tracks (1 target from EACH track every run).
+   - Dynamic Sub-Category Slice (SUBNODES_PER_RUN=3 diverse sub-nodes from `category_nodes` every run).
+3. TRUE ZERO-DELAY DUAL RADAR:
+   - Verifies Price Glitch (🚨🚨) & Big-Savings (💥💰⚡) hits immediately after EACH section/sub-node on /dp/ASIN
+     and dispatches to Telegram ON THE SPOT before moving to the next section.
+4. Personal Watchlist tracker + Price Snapshots + Variant/Size Arbitrage + Strict Bank Promo Separation +
+   Hybrid UAE Market Verifier (Noon/Carrefour local DBs + Live Search Grounding) + Fair-Share AI Trader Review.
 
 Usage:
     python amazon_deals_hunter.py
@@ -38,7 +39,7 @@ import statistics
 import sys
 import time
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import requests
 from google import genai
@@ -62,45 +63,50 @@ class Config:
     telegram_chat_id: str
     watchlist_url: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
-    market_check_enabled: bool = True      # Hybrid Noon/UAE market price comparison on top deals
-    market_check_model: str = ""           # Optional override; defaults to gemini_model
-    max_market_checks: int = 16            # Max live market lookups per run (cached 24h in SQLite)
+    market_check_enabled: bool = True
+    market_check_model: str = ""
+    max_market_checks: int = 16
     market_cache_hours: int = 24
-    drop_if_overpriced: bool = True        # Suppress alert if Amazon is >5% pricier than exact Noon/UAE match
-    amazon_only: bool = False              # require Amazon as seller (checked accurately after enrichment)
-    min_discount: float = 10.0             # explicit discount % for general pages
-    tracked_min_discount: float = 8.0      # sensitivity for dedicated category searches, outlet & global store
-    instant_drop_pct: float = 7.0          # drop vs. last recorded price (general pages)
-    tracked_drop_pct: float = 5.0          # drop vs. last recorded price (dedicated category searches)
-    hist_drop_pct: float = 10.0            # drop vs. 30d/365d median needed to become a candidate
-    direct_drop_pct: float = 12.0          # safety net: real DB drop % always included even if AI skips it
-    glitch_drop_pct: float = 45.0          # Price Glitch Radar: real DB plunge OR hidden size drop %
-    glitch_explicit_pct: float = 65.0      # Price Glitch Radar: verified extreme explicit discount %
-    savings_radar_drop_pct: float = 35.0   # Big-Savings Radar: real DB drop % trigger
-    savings_radar_min_drop_pct: float = 25.0 # Big-Savings Radar: DB drop % when paired with >= min_aed saved
-    savings_radar_min_aed: float = 500.0   # Big-Savings Radar: high absolute AED savings threshold
-    max_glitch_alerts: int = 8             # cap urgent radar alerts (glitches + big savings) per run
-    max_value_gems: int = 60               # dedicated quota for unbadged high-value/low-price gem candidates
-    max_per_category_hot: int = 2          # fair-share cap per category in individual hot alerts
-    max_per_category_digest: int = 4       # fair-share cap per category in digest summary
-    hist_min_samples: int = 3              # minimum samples before 30d/365d median is trusted
+    drop_if_overpriced: bool = True
+    amazon_only: bool = False
+    min_discount: float = 10.0
+    tracked_min_discount: float = 8.0
+    instant_drop_pct: float = 7.0
+    tracked_drop_pct: float = 5.0
+    hist_drop_pct: float = 10.0
+    direct_drop_pct: float = 12.0
+    glitch_drop_pct: float = 45.0
+    glitch_explicit_pct: float = 65.0
+    savings_radar_drop_pct: float = 35.0
+    savings_radar_min_drop_pct: float = 25.0
+    savings_radar_min_aed: float = 500.0
+    max_glitch_alerts: int = 8
+    max_value_gems: int = 60
+    max_per_category_hot: int = 2
+    max_per_category_digest: int = 4
+    # Full-Tree Discovery & Rolling Controls
+    tree_discovery_enabled: bool = True
+    tree_refresh_days: int = 7
+    subnodes_per_run: int = 3
+    special_hubs_per_run: int = 2
+    hist_min_samples: int = 3
     hist_year_days: int = 365
-    redrop_pct: float = 5.0                # alerted deals ONLY repeat if price drops >= this % below last alerted price
-    review_ttl_days: int = 2               # re-review rejected (never alerted) items after this many days
-    min_ai_score: int = 5                  # minimum score to show (5-6 go to Digest, 7+ go as Hot Alerts)
-    hot_ai_score: int = 7                  # threshold for immediate individual photo alerts
-    send_digest: bool = True               # group 5-6 deals in one clean digest message
-    enrich_details: bool = True            # visit /dp/ASIN for top diverse candidates & all urgent radar items
-    max_enrich_items: int = 80             # cap product pages visited per run (distributed fairly across categories)
-    custom_max_pages: int = 2              # numbered pages to crawl per search target
-    max_per_page: int = 100
-    max_deals_items: int = 250             # Today's Deals infinite scroll cap
-    max_coupons_items: int = 200           # Coupons section infinite scroll cap
-    max_outlet_items: int = 200            # Amazon Outlet infinite scroll cap
+    redrop_pct: float = 5.0
+    review_ttl_days: int = 2
+    min_ai_score: int = 5
+    hot_ai_score: int = 7
+    send_digest: bool = True
+    enrich_details: bool = True
+    max_enrich_items: int = 75
+    custom_max_pages: int = 2
+    max_per_page: int = 90
+    max_deals_items: int = 220
+    max_coupons_items: int = 180
+    max_outlet_items: int = 180
     max_ai_items: int = 220
     ai_batch_size: int = 40
-    max_alerts_per_run: int = 12           # max individual hot photo alerts per run
-    max_digest_items: int = 25             # max good deals inside the digest per run
+    max_alerts_per_run: int = 12
+    max_digest_items: int = 25
     page_retries: int = 2
     headless: bool = True
     db_path: str = "deals.db"
@@ -160,6 +166,10 @@ class Config:
             max_value_gems=num("MAX_VALUE_GEMS", 60, int),
             max_per_category_hot=num("MAX_PER_CATEGORY_HOT", 2, int),
             max_per_category_digest=num("MAX_PER_CATEGORY_DIGEST", 4, int),
+            tree_discovery_enabled=flag("TREE_DISCOVERY_ENABLED", True),
+            tree_refresh_days=num("TREE_REFRESH_DAYS", 7, int),
+            subnodes_per_run=num("SUBNODES_PER_RUN", 3, int),
+            special_hubs_per_run=num("SPECIAL_HUBS_PER_RUN", 2, int),
             hist_min_samples=num("HIST_MIN_SAMPLES", 3, int),
             hist_year_days=num("HIST_YEAR_DAYS", 365, int),
             redrop_pct=num("REDROP_PCT", 5.0),
@@ -168,12 +178,12 @@ class Config:
             hot_ai_score=num("HOT_AI_SCORE", 7, int),
             send_digest=flag("SEND_DIGEST", True),
             enrich_details=flag("ENRICH_DETAILS", True),
-            max_enrich_items=num("MAX_ENRICH_ITEMS", 80, int),
+            max_enrich_items=num("MAX_ENRICH_ITEMS", 75, int),
             custom_max_pages=num("CUSTOM_MAX_PAGES", 2, int),
-            max_per_page=num("MAX_PER_PAGE", 100, int),
-            max_deals_items=num("MAX_DEALS_ITEMS", 250, int),
-            max_coupons_items=num("MAX_COUPONS_ITEMS", 200, int),
-            max_outlet_items=num("MAX_OUTLET_ITEMS", 200, int),
+            max_per_page=num("MAX_PER_PAGE", 90, int),
+            max_deals_items=num("MAX_DEALS_ITEMS", 220, int),
+            max_coupons_items=num("MAX_COUPONS_ITEMS", 180, int),
+            max_outlet_items=num("MAX_OUTLET_ITEMS", 180, int),
             max_ai_items=num("MAX_AI_ITEMS", 220, int),
             ai_batch_size=num("AI_BATCH_SIZE", 40, int),
             max_alerts_per_run=num("MAX_ALERTS_PER_RUN", 12, int),
@@ -192,449 +202,230 @@ class Config:
 class Target:
     name: str
     url: str
-    kind: str         # tracked_search | outlet | coupons | deals | warehouse | under_100 | global_store | fashion_clearance | bestsellers | movers | watchlist
+    kind: str         # tracked_search | outlet | coupons | deals | warehouse | bazaar | renewed | subscribe_save | global_store | under_100 | fashion_clearance | bestsellers | movers | charts | subnode | watchlist
     category: str     # fair-share diversity bucket
     max_pages: int = 1
+    node_id: str = "" # populated when Target comes from dynamic `category_nodes`
 
 
-def build_stratified_tracks(cp: int) -> list[tuple[str, list[Target]]]:
-    """8 specialized tracks: ONE target is selected from EACH track on EVERY run, guaranteeing full diversity."""
+def build_special_hubs_pool(cp: int) -> list[Target]:
+    """Rotating Special Storefronts & Sitewide Charts (Bazaar, Renewed, S&S, Global Store, Kindle, Charts)."""
     return [
-        # Track 1: Technology (Laptops, Mobiles, PCs, Tablets, Monitors, Audio)
+        Target("أمازون بازار (Amazon Bazaar)", f"{BASE_URL}/bazaar", "bazaar", "bazaar", max_pages=1),
+        Target("أمازون مجدد — إلكترونيات وهواتف (Renewed)", f"{BASE_URL}/s?i=electronics&k=renewed&low-price=250&s=review-rank", "renewed", "renewed", max_pages=cp),
+        Target("اشترك ووفر (Subscribe & Save)", f"{BASE_URL}/b?node=20456151031", "subscribe_save", "subscribe_save", max_pages=1),
+        Target("المتجر العالمي — إلكترونيات (Global Store)", f"{BASE_URL}/s?i=electronics&rh=p_n_prime_domestic%3A20642116031&s=review-rank", "global_store", "global_store", max_pages=cp),
+        Target("ويرهاوس — الأعلى تقييماً (+100 درهم)", f"{BASE_URL}/s?i=warehouse-deals&low-price=100&s=review-rank", "warehouse", "warehouse", max_pages=1),
+        Target("الأسرع صعوداً — الموقع بالكامل (Movers & Shakers)", f"{BASE_URL}/gp/movers-and-shakers", "movers", "charts", max_pages=1),
+        Target("أجهزة كيندل وملحقاتها (Kindle)", f"{BASE_URL}/b?ie=UTF8&node=16481140031", "tracked_search", "tech", max_pages=1),
+        Target("أمازون مجدد — كمبيوتر ولابتوب (Renewed)", f"{BASE_URL}/s?i=computers&k=renewed&low-price=400&s=review-rank", "renewed", "renewed", max_pages=cp),
+        Target("المتجر العالمي — كمبيوتر وتقنية (Global Store)", f"{BASE_URL}/s?i=computers&rh=p_n_prime_domestic%3A20642116031&s=review-rank", "global_store", "global_store", max_pages=cp),
+        Target("الأكثر مبيعاً — الموقع بالكامل (Best Sellers)", f"{BASE_URL}/gp/bestsellers", "bestsellers", "charts", max_pages=1),
+        Target("الإصدارات الجديدة — الموقع بالكامل (New Releases)", f"{BASE_URL}/gp/new-releases", "charts", "charts", max_pages=1),
+        Target("المتجر العالمي — المنزل والمطبخ (Global Store)", f"{BASE_URL}/s?i=kitchen&rh=p_n_prime_domestic%3A20642116031&s=review-rank", "global_store", "global_store", max_pages=cp),
+        Target("الأكثر طلباً في القوائم (Most Wished For)", f"{BASE_URL}/gp/most-wished-for", "charts", "charts", max_pages=1),
+        Target("المتجر العالمي — أزياء وأحذية (Global Store)", f"{BASE_URL}/s?i=fashion&rh=p_n_prime_domestic%3A20642116031&s=review-rank", "global_store", "global_store", max_pages=cp),
+        Target("أمازون ويرهاوس — واجهة القسم (Resale Hub)", f"{BASE_URL}/b?ie=UTF8&node=22124388031", "warehouse", "warehouse", max_pages=1),
+        Target("المتجر العالمي — عدد وأدوات ورياضة (Global Store)", f"{BASE_URL}/s?i=tools&rh=p_n_prime_domestic%3A20642116031&s=review-rank", "global_store", "global_store", max_pages=cp),
+    ]
+
+
+def build_all_22_dept_tracks(cp: int) -> list[tuple[str, list[Target]]]:
+    """ALL 22 Official Amazon.ae Departments + sub-verticals grouped into 7 balanced stratified tracks."""
+    return [
+        # Track 1: Electronics, Computers & Software (Depts #1, #2, #22b)
         (
-            "tech",
+            "tech_compute",
             [
                 Target(
-                    "تكنولوجيا — لابتوب وكمبيوتر (برايم)",
-                    "https://www.amazon.ae/s?i=computers&rh=n%3A11497746031%2Cp_n_prime_domestic%3A20642115031%257C20642116031&dc&language=ar&rnid=20642114031",
-                    "tracked_search",
-                    "tech",
-                    max_pages=cp,
-                ),
-                Target(
-                    "تكنولوجيا — موبايلات وهواتف ذكية",
-                    f"{BASE_URL}/s?i=electronics&k=smartphone&low-price=350&s=review-rank",
-                    "tracked_search",
-                    "tech",
-                    max_pages=cp,
-                ),
-                Target(
-                    "تكنولوجيا — إلكترونيات (براندات مختارة)",
+                    "1. الإلكترونيات — براندات مختارة (متابعة خاصة)",
                     "https://www.amazon.ae/-/ar/s?i=electronics&rh=n%3A15415001031%2Cp_123%3A110955%257C146762%257C1500397%257C253649%257C32374%257C338933%257C424137%257C465755%257C46655%257C568349&dc&language=ar&rnid=91128480031",
-                    "tracked_search",
-                    "tech",
-                    max_pages=cp,
+                    "tracked_search", "tech", max_pages=cp,
                 ),
                 Target(
-                    "تكنولوجيا — الأكثر مبيعاً (كمبيوتر ولابتوب)",
-                    f"{BASE_URL}/gp/bestsellers/computers",
-                    "bestsellers",
-                    "tech",
-                    max_pages=2,
+                    "2. الكمبيوتر — لابتوب وكمبيوتر (برايم)",
+                    "https://www.amazon.ae/s?i=computers&rh=n%3A11497746031%2Cp_n_prime_domestic%3A20642115031%257C20642116031&dc&language=ar&rnid=20642114031",
+                    "tracked_search", "tech", max_pages=cp,
                 ),
-                Target(
-                    "تكنولوجيا — تابلت وآيباد",
-                    f"{BASE_URL}/s?i=computers&k=tablet&low-price=300&s=review-rank",
-                    "tracked_search",
-                    "tech",
-                    max_pages=cp,
-                ),
-                Target(
-                    "تكنولوجيا — قفزات الإلكترونيات والكمبيوتر",
-                    f"{BASE_URL}/gp/movers-and-shakers/electronics",
-                    "movers",
-                    "tech",
-                    max_pages=1,
-                ),
-                Target(
-                    "تكنولوجيا — سماعات وساعات ذكية",
-                    f"{BASE_URL}/s?i=electronics&k=wireless+headphones&low-price=80&s=review-rank",
-                    "tracked_search",
-                    "tech",
-                    max_pages=cp,
-                ),
-                Target(
-                    "تكنولوجيا — قفزات الكمبيوتر والملحقات",
-                    f"{BASE_URL}/gp/movers-and-shakers/computers",
-                    "movers",
-                    "tech",
-                    max_pages=1,
-                ),
+                Target("1. الإلكترونيات — موبايلات وهواتف ذكية", f"{BASE_URL}/s?i=electronics&k=smartphone&low-price=350&s=review-rank", "tracked_search", "tech", max_pages=cp),
+                Target("1. الإلكترونيات — فهرس القسم الكامل", f"{BASE_URL}/s?i=electronics&s=review-rank", "tracked_search", "tech", max_pages=cp),
+                Target("2. الكمبيوتر — فهرس القسم الكامل (هاردوير/شاشات/تابلت)", f"{BASE_URL}/s?i=computers&s=review-rank", "tracked_search", "tech", max_pages=cp),
+                Target("1. الإلكترونيات — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/electronics", "bestsellers", "tech", max_pages=1),
+                Target("2. الكمبيوتر — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/computers", "bestsellers", "tech", max_pages=1),
+                Target("1. الإلكترونيات — قفزات المبيعات", f"{BASE_URL}/gp/movers-and-shakers/electronics", "movers", "tech", max_pages=1),
+                Target("2. الكمبيوتر — قفزات المبيعات", f"{BASE_URL}/gp/movers-and-shakers/computers", "movers", "tech", max_pages=1),
+                Target("1. الإلكترونيات — إصدارات جديدة", f"{BASE_URL}/gp/new-releases/electronics", "charts", "tech", max_pages=1),
+                Target("22. البرمجيات — فهرس القسم (Software)", f"{BASE_URL}/s?i=software&s=review-rank", "tracked_search", "tech", max_pages=1),
             ],
         ),
-        # Track 2: TVs & Video Games
+        # Track 2: TVs, Video Games & Musical Instruments (Depts #1b, #11, #21)
         (
-            "tv_gaming",
+            "tv_gaming_mi",
             [
-                Target(
-                    "تلفزيونات — شاشات 4K ذكية",
-                    f"{BASE_URL}/s?i=electronics&k=smart+tv+4k&low-price=500&s=review-rank",
-                    "tracked_search",
-                    "tv_gaming",
-                    max_pages=cp,
-                ),
-                Target(
-                    "ألعاب الفيديو — الأكثر مبيعاً",
-                    f"{BASE_URL}/gp/bestsellers/videogames",
-                    "bestsellers",
-                    "tv_gaming",
-                    max_pages=1,
-                ),
-                Target(
-                    "ألعاب الفيديو — قفزات المبيعات",
-                    f"{BASE_URL}/gp/movers-and-shakers/videogames",
-                    "movers",
-                    "tv_gaming",
-                    max_pages=1,
-                ),
-                Target(
-                    "ألعاب الفيديو — بلايستيشن 5 وملحقاته",
-                    f"{BASE_URL}/s?i=videogames&k=playstation+5&low-price=60&s=review-rank",
-                    "tracked_search",
-                    "tv_gaming",
-                    max_pages=cp,
-                ),
-                Target(
-                    "ألعاب الفيديو — نينتندو سويتش وألعاب",
-                    f"{BASE_URL}/s?i=videogames&k=nintendo+switch&low-price=60&s=review-rank",
-                    "tracked_search",
-                    "tv_gaming",
-                    max_pages=cp,
-                ),
-                Target(
-                    "تلفزيونات وصوتيات — ساوندبار ومسرح منزلي",
-                    f"{BASE_URL}/s?i=electronics&k=soundbar&low-price=150&s=review-rank",
-                    "tracked_search",
-                    "tv_gaming",
-                    max_pages=cp,
-                ),
+                Target("1. تلفزيونات 4K ذكية", f"{BASE_URL}/s?i=electronics&k=smart+tv+4k&low-price=500&s=review-rank", "tracked_search", "tv_gaming", max_pages=cp),
+                Target("11. ألعاب الفيديو — فهرس القسم الكامل", f"{BASE_URL}/s?i=videogames&s=review-rank", "tracked_search", "tv_gaming", max_pages=cp),
+                Target("11. ألعاب الفيديو — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/videogames", "bestsellers", "tv_gaming", max_pages=1),
+                Target("11. ألعاب الفيديو — قفزات المبيعات", f"{BASE_URL}/gp/movers-and-shakers/videogames", "movers", "tv_gaming", max_pages=1),
+                Target("21. الآلات الموسيقية ومعدات الصوت — فهرس القسم", f"{BASE_URL}/s?i=mi&s=review-rank", "tracked_search", "mi_arts", max_pages=cp),
+                Target("1. كاميرات وتصوير وساوندبار", f"{BASE_URL}/s?i=electronics&k=soundbar+camera&low-price=150&s=review-rank", "tracked_search", "tv_gaming", max_pages=cp),
+                Target("21. الآلات الموسيقية — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/musical-instruments", "bestsellers", "mi_arts", max_pages=1),
             ],
         ),
-        # Track 3: Home, Cleaning, Detergents, Shower Gel & Appliances
+        # Track 3: Appliances, Home & Kitchen, Lighting & Garden (Depts #3, #4, #15, #16)
         (
-            "home_cleaning",
+            "home_appliances_garden",
             [
-                Target(
-                    "المنزل والمنظفات — الأكثر مبيعاً (العناية والمنزل)",
-                    f"{BASE_URL}/gp/bestsellers/hpc",
-                    "bestsellers",
-                    "home_cleaning",
-                    max_pages=1,
-                ),
-                Target(
-                    "المنظفات — مساحيق غسيل وتنظيف",
-                    f"{BASE_URL}/s?i=hpc&k=laundry+detergent&high-price=150&s=review-rank",
-                    "tracked_search",
-                    "home_cleaning",
-                    max_pages=cp,
-                ),
-                Target(
-                    "العناية الشخصية — شاور جيل وغسول جسم",
-                    f"{BASE_URL}/s?i=beauty&k=shower+gel&high-price=100&s=review-rank",
-                    "tracked_search",
-                    "home_cleaning",
-                    max_pages=cp,
-                ),
-                Target(
-                    "المنزل والمطبخ — الأكثر مبيعاً",
-                    f"{BASE_URL}/gp/bestsellers/kitchen",
-                    "bestsellers",
-                    "home_cleaning",
-                    max_pages=1,
-                ),
-                Target(
-                    "الأجهزة المنزلية — قفزات المبيعات",
-                    f"{BASE_URL}/gp/movers-and-shakers/appliances",
-                    "movers",
-                    "home_cleaning",
-                    max_pages=1,
-                ),
-                Target(
-                    "العناية والجمال — قفزات المبيعات",
-                    f"{BASE_URL}/gp/movers-and-shakers/beauty",
-                    "movers",
-                    "home_cleaning",
-                    max_pages=1,
-                ),
-                Target(
-                    "المنظفات — أقراص غسالة الأطباق ومنظفات",
-                    f"{BASE_URL}/s?i=hpc&k=dishwasher+tablets&high-price=150&s=review-rank",
-                    "tracked_search",
-                    "home_cleaning",
-                    max_pages=cp,
-                ),
-                Target(
-                    "الأجهزة المنزلية — الأكثر مبيعاً",
-                    f"{BASE_URL}/gp/bestsellers/appliances",
-                    "bestsellers",
-                    "home_cleaning",
-                    max_pages=1,
-                ),
+                Target("3. الأجهزة المنزلية الكبيرة — فهرس القسم (Appliances)", f"{BASE_URL}/s?i=appliances&s=review-rank", "tracked_search", "appliances", max_pages=cp),
+                Target("4. المنزل والمطبخ — فهرس القسم الكامل (Kitchen)", f"{BASE_URL}/s?i=kitchen&s=review-rank", "tracked_search", "home_cleaning", max_pages=cp),
+                Target("15. الإضاءة والمصابيح الذكية — فهرس القسم (Lighting)", f"{BASE_URL}/s?i=lighting&s=review-rank", "tracked_search", "home_cleaning", max_pages=cp),
+                Target("16. الحديقة والخارجية — فهرس القسم (Garden)", f"{BASE_URL}/s?i=garden&s=review-rank", "tracked_search", "home_cleaning", max_pages=cp),
+                Target("4. المنزل والمطبخ — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/kitchen", "bestsellers", "home_cleaning", max_pages=1),
+                Target("3. الأجهزة المنزلية — قفزات المبيعات", f"{BASE_URL}/gp/movers-and-shakers/appliances", "movers", "appliances", max_pages=1),
+                Target("4. رفايع أقل من 100 درهم — منظمات المطبخ والبيت", f"{BASE_URL}/s?i=kitchen&k=kitchen+home+organizer&low-price=15&high-price=100&s=review-rank", "under_100", "under_100", max_pages=cp),
+                Target("4. المنزل والمطبخ — قفزات المبيعات", f"{BASE_URL}/gp/movers-and-shakers/kitchen", "movers", "home_cleaning", max_pages=1),
+                Target("3. الأجهزة المنزلية — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/appliances", "bestsellers", "appliances", max_pages=1),
             ],
         ),
-        # Track 4: Under 100 AED Home & Tech Gems
+        # Track 4: Grocery/Coffee, Health & Household, Beauty, Baby & Pets (Depts #5, #6, #7, #9, #19)
         (
-            "under_100",
+            "grocery_hpc_beauty_baby_pets",
             [
+                Target("5. السوبرماركت — حبوب القهوة 1 كجم وإسبريسو", f"{BASE_URL}/s?i=grocery&k=coffee+beans+1kg&low-price=30&s=review-rank", "tracked_search", "coffee_grocery", max_pages=cp),
+                Target("6. الصحة والمنزل — فهرس القسم (منظفات ومستهلكات)", f"{BASE_URL}/s?i=hpc&s=review-rank", "tracked_search", "home_cleaning", max_pages=cp),
+                Target("7. الجمال والعناية — فهرس القسم (عطور/بشرة/شاور جيل)", f"{BASE_URL}/s?i=beauty&s=review-rank", "tracked_search", "beauty_baby", max_pages=cp),
+                Target("9. منتجات الأطفال والرضّع — فهرس القسم (Baby)", f"{BASE_URL}/s?i=baby&s=review-rank", "tracked_search", "beauty_baby", max_pages=cp),
+                Target("19. مستلزمات الحيوانات الأليفة — فهرس القسم (Pets)", f"{BASE_URL}/s?i=pets&s=review-rank", "tracked_search", "pets_books", max_pages=cp),
                 Target(
-                    "رفايع أقل من 100 درهم — منظمات ورفايع المطبخ",
-                    f"{BASE_URL}/s?i=kitchen&k=kitchen+organizer&low-price=15&high-price=100&s=review-rank",
-                    "under_100",
-                    "under_100",
-                    max_pages=cp,
-                ),
-                Target(
-                    "رفايع أقل من 100 درهم — أدوات وتنظيم البيت",
-                    f"{BASE_URL}/s?i=kitchen&k=home+storage+organizer&low-price=15&high-price=100&s=review-rank",
-                    "under_100",
-                    "under_100",
-                    max_pages=cp,
-                ),
-                Target(
-                    "لقطات أقل من 100 درهم — شواحن وإكسسوارات تقنية",
-                    f"{BASE_URL}/s?i=electronics&k=fast+charger+usb+c&low-price=20&high-price=100&s=review-rank",
-                    "under_100",
-                    "under_100",
-                    max_pages=cp,
-                ),
-                Target(
-                    "رفايع أقل من 100 درهم — قفزات المنزل والمطبخ",
-                    f"{BASE_URL}/gp/movers-and-shakers/kitchen",
-                    "under_100",
-                    "under_100",
-                    max_pages=1,
-                ),
-                Target(
-                    "لقطات أقل من 100 درهم — عدد وأدوات منزلية",
-                    f"{BASE_URL}/s?i=tools&k=tool+set&low-price=20&high-price=100&s=review-rank",
-                    "under_100",
-                    "under_100",
-                    max_pages=cp,
-                ),
-                Target(
-                    "لقطات أقل من 100 درهم — مستلزمات السيارات",
-                    f"{BASE_URL}/gp/bestsellers/automotive",
-                    "under_100",
-                    "under_100",
-                    max_pages=1,
-                ),
-            ],
-        ),
-        # Track 5: Amazon Global Store
-        (
-            "global_store",
-            [
-                Target(
-                    "المتجر العالمي — إلكترونيات (شحن دولي)",
-                    f"{BASE_URL}/s?i=electronics&rh=p_n_prime_domestic%3A20642116031&s=review-rank",
-                    "global_store",
-                    "global_store",
-                    max_pages=cp,
-                ),
-                Target(
-                    "المتجر العالمي — كمبيوتر وتقنية (شحن دولي)",
-                    f"{BASE_URL}/s?i=computers&rh=p_n_prime_domestic%3A20642116031&s=review-rank",
-                    "global_store",
-                    "global_store",
-                    max_pages=cp,
-                ),
-                Target(
-                    "المتجر العالمي — المنزل والمطبخ (شحن دولي)",
-                    f"{BASE_URL}/s?i=kitchen&rh=p_n_prime_domestic%3A20642116031&s=review-rank",
-                    "global_store",
-                    "global_store",
-                    max_pages=cp,
-                ),
-                Target(
-                    "المتجر العالمي — أزياء وأحذية (شحن دولي)",
-                    f"{BASE_URL}/s?i=fashion&rh=p_n_prime_domestic%3A20642116031&s=review-rank",
-                    "global_store",
-                    "global_store",
-                    max_pages=cp,
-                ),
-                Target(
-                    "المتجر العالمي — عدد وأدوات ومنتجات مميزة",
-                    f"{BASE_URL}/s?i=tools&rh=p_n_prime_domestic%3A20642116031&s=review-rank",
-                    "global_store",
-                    "global_store",
-                    max_pages=cp,
-                ),
-            ],
-        ),
-        # Track 6: Coffee Beans & Grocery
-        (
-            "coffee_grocery",
-            [
-                Target(
-                    "حبوب القهوة — حبوب قهوة 1 كجم",
-                    f"{BASE_URL}/s?i=grocery&k=coffee+beans+1kg&low-price=30&s=review-rank",
-                    "tracked_search",
-                    "coffee_grocery",
-                    max_pages=cp,
-                ),
-                Target(
-                    "حبوب القهوة — حبوب إسبريسو وقهوة مختصة",
-                    f"{BASE_URL}/s?i=grocery&k=espresso+coffee+beans&low-price=25&s=review-rank",
-                    "tracked_search",
-                    "coffee_grocery",
-                    max_pages=cp,
-                ),
-                Target(
-                    "سوبرماركت — متابعة خاصة (برايم)",
+                    "5. السوبرماركت — متابعة خاصة (برايم)",
                     "https://www.amazon.ae/s?i=grocery&rh=n%3A15160177031%2Cp_n_prime_domestic%3A20642115031%257C20642116031&dc&language=ar&rnid=20642114031",
-                    "tracked_search",
-                    "coffee_grocery",
-                    max_pages=cp,
+                    "tracked_search", "coffee_grocery", max_pages=cp,
                 ),
-                Target(
-                    "سوبرماركت — الأكثر مبيعاً",
-                    f"{BASE_URL}/gp/bestsellers/grocery",
-                    "bestsellers",
-                    "coffee_grocery",
-                    max_pages=1,
-                ),
+                Target("6. الصحة والمنزل — الأكثر مبيعاً (HPC)", f"{BASE_URL}/gp/bestsellers/hpc", "bestsellers", "home_cleaning", max_pages=1),
+                Target("7. الجمال والعناية — قفزات المبيعات", f"{BASE_URL}/gp/movers-and-shakers/beauty", "movers", "beauty_baby", max_pages=1),
+                Target("5. السوبرماركت — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/grocery", "bestsellers", "coffee_grocery", max_pages=1),
+                Target("9. منتجات الأطفال — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/baby", "bestsellers", "beauty_baby", max_pages=1),
             ],
         ),
-        # Track 7: Fashion (Women's, Kids' & Men's balanced rotation)
+        # Track 5: Fashion — Women's, Kids', Men's & Brand Clearance (Dept #8)
         (
-            "fashion",
+            "fashion_all",
             [
-                Target(
-                    "الأزياء النسائي — ملابس وعروض نسائية",
-                    f"{BASE_URL}/s?i=fashion&k=women+clothing&s=review-rank",
-                    "fashion_clearance",
-                    "fashion_women_kids",
-                    max_pages=cp,
-                ),
-                Target(
-                    "أزياء الأطفال — ملابس أطفال",
-                    f"{BASE_URL}/s?i=fashion&k=kids+clothing&s=review-rank",
-                    "fashion_clearance",
-                    "fashion_women_kids",
-                    max_pages=cp,
-                ),
-                Target(
-                    "تصفية أزياء رجالي — Jack & Jones (ملابس وأحذية)",
-                    f"{BASE_URL}/s?k=Jack+%26+Jones+men&i=fashion&s=price-asc-rank",
-                    "fashion_clearance",
-                    "fashion_men",
-                    max_pages=cp,
-                ),
-                Target(
-                    "الأزياء النسائي — أحذية وحقائب نسائية",
-                    f"{BASE_URL}/s?i=fashion&k=women+shoes&s=review-rank",
-                    "fashion_clearance",
-                    "fashion_women_kids",
-                    max_pages=cp,
-                ),
-                Target(
-                    "أزياء الأطفال — أحذية أطفال",
-                    f"{BASE_URL}/s?i=fashion&k=kids+shoes&s=review-rank",
-                    "fashion_clearance",
-                    "fashion_women_kids",
-                    max_pages=cp,
-                ),
-                Target(
-                    "تصفية أحذية رجالي — براندات (Clarks / Adidas / Nike)",
-                    f"{BASE_URL}/s?k=adidas+men+shoes&i=fashion&s=price-asc-rank",
-                    "fashion_clearance",
-                    "fashion_men",
-                    max_pages=cp,
-                ),
-                Target(
-                    "الأزياء — قفزات المبيعات (نسائي ورجالي وأطفال)",
-                    f"{BASE_URL}/gp/movers-and-shakers/fashion",
-                    "movers",
-                    "fashion_women_kids",
-                    max_pages=1,
-                ),
-                Target(
-                    "تصفية أحذية رجالي — Jack & Jones (أحذية وبوتات)",
-                    f"{BASE_URL}/s?k=Jack+%26+Jones+shoes&i=fashion&s=price-asc-rank",
-                    "fashion_clearance",
-                    "fashion_men",
-                    max_pages=cp,
-                ),
+                Target("8. الأزياء — واجهة القسم الكامل (Fashion Hub)", f"{BASE_URL}/s?i=fashion&s=review-rank", "fashion_clearance", "fashion_women_kids", max_pages=cp),
+                Target("8. الأزياء النسائي — ملابس وأحذية نسائية", f"{BASE_URL}/s?i=fashion&k=women+clothing+shoes&s=review-rank", "fashion_clearance", "fashion_women_kids", max_pages=cp),
+                Target("8. أزياء الأطفال — ملابس وأحذية أطفال", f"{BASE_URL}/s?i=fashion&k=kids+clothing+shoes&s=review-rank", "fashion_clearance", "fashion_women_kids", max_pages=cp),
+                Target("8. تصفية رجالي — Jack & Jones (ملابس وأحذية)", f"{BASE_URL}/s?k=Jack+%26+Jones+men&i=fashion&s=price-asc-rank", "fashion_clearance", "fashion_men", max_pages=cp),
+                Target("8. تصفية أحذية براندات — Adidas / Nike / Clarks", f"{BASE_URL}/s?k=adidas+men+shoes&i=fashion&s=price-asc-rank", "fashion_clearance", "fashion_men", max_pages=cp),
+                Target("8. الأزياء — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/fashion", "bestsellers", "fashion_women_kids", max_pages=1),
+                Target("8. الأزياء — قفزات المبيعات", f"{BASE_URL}/gp/movers-and-shakers/fashion", "movers", "fashion_women_kids", max_pages=1),
+                Target("8. ساعات وحقائب ونظارات (Fashion)", f"{BASE_URL}/s?i=fashion&k=watch+bag+sunglasses&s=review-rank", "fashion_clearance", "fashion_men", max_pages=cp),
             ],
         ),
-        # Track 8: Bicycles, Books, Baby & Special Pick
+        # Track 6: Automotive, Tools, Industrial & Under-100 Tech/Tool Gems (Depts #12, #14, #22a)
         (
-            "bikes_books",
+            "auto_tools_industrial",
             [
-                Target(
-                    "الدراجات — دراجات هوائية وجبلية",
-                    f"{BASE_URL}/s?i=sports&k=mountain+bicycle&low-price=200&s=review-rank",
-                    "tracked_search",
-                    "bikes_books",
-                    max_pages=cp,
-                ),
-                Target(
-                    "الكتب — الأكثر مبيعاً (Books)",
-                    f"{BASE_URL}/gp/bestsellers/books",
-                    "bestsellers",
-                    "bikes_books",
-                    max_pages=1,
-                ),
-                Target(
-                    "الكتب — قفزات المبيعات (Books)",
-                    f"{BASE_URL}/gp/movers-and-shakers/books",
-                    "movers",
-                    "bikes_books",
-                    max_pages=1,
-                ),
-                Target(
-                    "الدراجات والرياضة — الأكثر مبيعاً",
-                    f"{BASE_URL}/gp/bestsellers/sports",
-                    "bestsellers",
-                    "bikes_books",
-                    max_pages=1,
-                ),
-                Target(
-                    "مستلزمات الأطفال — الأكثر مبيعاً",
-                    f"{BASE_URL}/gp/bestsellers/baby",
-                    "bestsellers",
-                    "bikes_books",
-                    max_pages=1,
-                ),
-                Target(
-                    "متابعة خاصة — قسم مختار (برايم محلي)",
-                    "https://www.amazon.ae/s?rh=n%3A15150009031%2Cp_n_prime_domestic%3A20642115031&dc&language=ar&rnid=20642114031",
-                    "tracked_search",
-                    "home_cleaning",
-                    max_pages=cp,
-                ),
+                Target("12. السيارات ومستلزماتها — فهرس القسم (Automotive)", f"{BASE_URL}/s?i=automotive&s=review-rank", "tracked_search", "auto_tools", max_pages=cp),
+                Target("14. العدد وتحسين المنزل — فهرس القسم (Tools)", f"{BASE_URL}/s?i=tools&s=review-rank", "tracked_search", "auto_tools", max_pages=cp),
+                Target("22. الصناعي والعلمي — فهرس القسم (Industrial)", f"{BASE_URL}/s?i=industrial&s=review-rank", "tracked_search", "auto_tools", max_pages=cp),
+                Target("لقطات أقل من 100 درهم — شواحن وإكسسوارات تقنية", f"{BASE_URL}/s?i=electronics&k=fast+charger+usb+c&low-price=20&high-price=100&s=review-rank", "under_100", "under_100", max_pages=cp),
+                Target("12. السيارات — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/automotive", "bestsellers", "auto_tools", max_pages=1),
+                Target("14. العدد والأدوات — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/tools", "bestsellers", "auto_tools", max_pages=1),
+                Target("لقطات أقل من 100 درهم — عدد وأدوات منزلية", f"{BASE_URL}/s?i=tools&k=tool+set&low-price=20&high-price=100&s=review-rank", "under_100", "under_100", max_pages=cp),
+            ],
+        ),
+        # Track 7: Sports/Bikes, Toys, Books, Office & Arts/Crafts (Depts #10, #13, #17, #18, #20)
+        (
+            "sports_toys_books_office_arts",
+            [
+                Target("13. الرياضة والأنشطة الخارجية — فهرس القسم (Sports)", f"{BASE_URL}/s?i=sports&s=review-rank", "tracked_search", "sports_toys", max_pages=cp),
+                Target("10. الألعاب والدمى — فهرس القسم (Toys & Lego)", f"{BASE_URL}/s?i=toys&s=review-rank", "tracked_search", "sports_toys", max_pages=cp),
+                Target("17. الكتب — فهرس القسم الكامل (Books)", f"{BASE_URL}/s?i=stripbooks&s=review-rank", "tracked_search", "pets_books", max_pages=cp),
+                Target("18. المستلزمات المكتبية والقرطاسية — فهرس القسم (Office)", f"{BASE_URL}/s?i=office-products&s=review-rank", "tracked_search", "pets_books", max_pages=cp),
+                Target("20. الفنون والحرف والخياطة — فهرس القسم (Arts & Crafts)", f"{BASE_URL}/s?i=arts-crafts&s=review-rank", "tracked_search", "mi_arts", max_pages=cp),
+                Target("13. الدراجات الهوائية والجبلية", f"{BASE_URL}/s?i=sports&k=mountain+bicycle&low-price=200&s=review-rank", "tracked_search", "sports_toys", max_pages=cp),
+                Target("17. الكتب — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/books", "bestsellers", "pets_books", max_pages=1),
+                Target("10. الألعاب والدمى — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/toys", "bestsellers", "sports_toys", max_pages=1),
+                Target("13. الرياضة — قفزات المبيعات", f"{BASE_URL}/gp/movers-and-shakers/sports", "movers", "sports_toys", max_pages=1),
+                Target("18. المكتب والقرطاسية — الأكثر مبيعاً", f"{BASE_URL}/gp/bestsellers/officeproduct", "bestsellers", "pets_books", max_pages=1),
             ],
         ),
     ]
+
+
+def build_subnode_url(node_id: str, crawl_count: int) -> tuple[str, str]:
+    """Rotate across 3 price/sort bands on discovered Browse Nodes to bypass Amazon's 7-page limit."""
+    band = crawl_count % 3
+    if band == 0:
+        return f"{BASE_URL}/s?rh=n%3A{node_id}&s=review-rank", "الأعلى تقييماً"
+    if band == 1:
+        return f"{BASE_URL}/s?rh=n%3A{node_id}&high-price=150&s=review-rank", "أقل من 150 درهم"
+    return f"{BASE_URL}/s?rh=n%3A{node_id}&low-price=150&s=review-rank", "فوق 150 درهم"
 
 
 def build_targets(cfg: Config, store: "Store") -> list[Target]:
-    """Always-on high-value hubs (Outlet, Deals, Coupons, Quality Warehouse) + 1 fresh target from ALL 8 tracks."""
+    """Always-on Core (4) + Special Storefronts (2) + All 22 Depts Stratified (7) + Dynamic Sub-Nodes (3)."""
     cp = max(1, cfg.custom_max_pages)
-    targets = [
+    targets: list[Target] = [
         Target("قسم الأوتلت (Amazon Outlet)", f"{BASE_URL}/outlet", "outlet", "outlet", max_pages=1),
         Target("المستعمل (Warehouse) — وصل حديثاً (+80 درهم)", f"{BASE_URL}/s?i=warehouse-deals&low-price=80&s=date-desc-rank", "warehouse", "warehouse", max_pages=2),
-        Target("المستعمل (Warehouse) — الأعلى تقييماً (+100 درهم)", f"{BASE_URL}/s?i=warehouse-deals&low-price=100&s=review-rank", "warehouse", "warehouse", max_pages=1),
         Target("قسم الكوبونات (Coupons)", "https://www.amazon.ae/deals?language=ar&_encoding=UTF8&ref_=sv_gb_2&bubble-id=deals-collection-coupons", "coupons", "coupons_deals", max_pages=1),
-        Target("عروض اليوم (Deals)", f"{BASE_URL}/gp/goldbox", "deals", "coupons_deals", max_pages=1),
+        Target("عروض اليوم (Today's Deals)", f"{BASE_URL}/deals", "deals", "coupons_deals", max_pages=1),
     ]
 
-    picked_names: list[str] = []
-    for track_id, pool in build_stratified_tracks(cp):
+    # 1. Rotating Special Storefronts (Bazaar, Renewed, S&S, Global Store, Kindle, Charts)
+    hubs_pool = build_special_hubs_pool(cp)
+    hub_n = max(0, min(cfg.special_hubs_per_run, len(hubs_pool)))
+    if hub_n > 0:
+        try:
+            h_cur = int(store.meta_get("special_hub_cursor") or 0) % len(hubs_pool)
+        except ValueError:
+            h_cur = 0
+        hub_slice = [hubs_pool[(h_cur + i) % len(hubs_pool)] for i in range(hub_n)]
+        targets.extend(hub_slice)
+        if not cfg.dry_run:
+            store.meta_set("special_hub_cursor", (h_cur + hub_n) % len(hubs_pool))
+        log.info("Special hubs slice (%d): %s", hub_n, " | ".join(t.name for t in hub_slice))
+
+    # 2. All 22 Official Departments — 7 Stratified Tracks (1 from EACH track every run)
+    picked_depts: list[str] = []
+    for track_id, pool in build_all_22_dept_tracks(cp):
         if not pool:
             continue
-        meta_key = f"track_cursor_{track_id}"
+        meta_key = f"dept_track_cursor_{track_id}"
         try:
             cursor = int(store.meta_get(meta_key) or 0) % len(pool)
         except ValueError:
             cursor = 0
         chosen = pool[cursor]
         targets.append(chosen)
-        picked_names.append(chosen.name)
+        picked_depts.append(chosen.name)
         if not cfg.dry_run:
             store.meta_set(meta_key, (cursor + 1) % len(pool))
+    log.info("22-Dept stratified slice (%d tracks): %s", len(picked_depts), " | ".join(picked_depts))
 
-    log.info("Stratified diverse slice (%d tracks): %s", len(picked_names), " | ".join(picked_names))
+    # 3. Dynamic Sub-Category Tree Nodes (from `category_nodes` table)
+    if cfg.tree_discovery_enabled and cfg.subnodes_per_run > 0:
+        sub_rows = store.pick_next_subnodes(cfg.subnodes_per_run)
+        if sub_rows:
+            sub_names: list[str] = []
+            for r in sub_rows:
+                nid = str(r["node_id"])
+                cnt = int(r["crawl_count"] or 0)
+                sub_url, band_lbl = build_subnode_url(nid, cnt)
+                lbl = f"فرع الشجرة — {r['name']} ({band_lbl})"
+                targets.append(
+                    Target(
+                        name=lbl,
+                        url=sub_url,
+                        kind="subnode",
+                        category=str(r["category"] or "tree_subnode"),
+                        max_pages=1,
+                        node_id=nid,
+                    )
+                )
+                sub_names.append(f"{r['name']} [#{nid}]")
+            log.info("Dynamic Sub-Node Tree slice (%d/%d total nodes): %s", len(sub_rows), store.count_nodes(), " | ".join(sub_names))
+
     return targets
 
 
@@ -657,35 +448,29 @@ class Deal:
     in_stock: bool | None = None
     rating: float | None = None
     reviews_count: int | None = None
-    # Standard Amazon coupon (verified voucher ONLY)
     coupon: str = ""
     coupon_savings_aed: float | None = None
-    # Net Amazon price & savings (WITHOUT bank promos)
     effective_price: float | None = None
     price_before: float | None = None
     savings_aed: float | None = None
     savings_pct: float | None = None
-    # Optional Bank/Card promo (displayed separately, NEVER subtracted from main price)
     bank_promo: str = ""
     bank_label: str = ""
     bank_savings_aed: float | None = None
     bank_price_after: float | None = None
     bank_min_spend: float | None = None
     bank_cap_aed: float | None = None
-    # Variant / Size Arbitrage metrics
     has_variant_spread: bool = False
     variant_max_price: float | None = None
     cheapest_variant: str = ""
     variant_sibling_price: float | None = None
     variant_drop_pct: float | None = None
-    # UAE Market Comparison (Noon / Carrefour / Sharaf DG / Jumbo / LuLu)
     market_store: str = ""
     market_price: float | None = None
     market_diff_aed: float | None = None
     market_diff_pct: float | None = None
     market_note: str = ""
     market_overpriced: bool = False
-    # Snapshot & Historical DB comparison
     last_price: float | None = None
     last_price_ts: float | None = None
     last_change_aed: float | None = None
@@ -701,11 +486,11 @@ class Deal:
     year_max: float | None = None
     db_samples: int = 0
     is_all_time_low: bool = False
-    # Urgent Radar & Discovery Lanes
-    is_potential_glitch: bool = False   # True for BOTH "glitch" and "big_savings" urgent radar items
+    is_potential_glitch: bool = False
     radar_kind: str = ""                # "" | "glitch" | "big_savings"
     glitch_reason: str = ""
     is_value_gem_candidate: bool = False
+    enriched: bool = False
     id: int = -1
 
 
@@ -731,10 +516,11 @@ class ScrapeError(Exception):
 
 
 # --------------------------------------------------------------------------- #
-# Parsing, Coupon, Bank Promo & Value-Gem Helpers
+# Parsing, Sub-Node Tree Helpers, Coupon & Bank Separation
 # --------------------------------------------------------------------------- #
 ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)")
 ASIN_ONLY_RE = re.compile(r"[A-Z0-9]{10}")
+_NODE_ID_RE = re.compile(r"(?:[?&]node=|n(?:%3A|:))(\d{7,13})\b", re.I)
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 _NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _TEXT_PRICE_RE = re.compile(
@@ -749,6 +535,31 @@ _BADGE_RE = re.compile(
     re.I,
 )
 
+# Skip non-deal service/account/navigation links during automatic Site Directory & sidebar tree harvesting
+_SKIP_NODE_TEXT_RE = re.compile(
+    r"\b(?:gift\s*card|prime\s*(?:video|music|gaming|membership)|home\s*services|amazon\s*(?:now|fresh|business|pay|pharmacy)|"
+    r"audible|kindle\s*unlimited|help|customer\s*service|sell\s*on\s*amazon|your\s*account|sign\s*in|deals\s*store|"
+    r"all\s*departments|see\s*more|see\s*less|clear|any\s*department)\b|"
+    r"(?:بطاقات\s*الهدايا|خدمات\s*أمازون|أمازون\s*(?:ناو|فريش|برايم)|المساعدة|حسابك|تسجيل\s*الدخول|كل\s*الأقسام|عرض\s*المزيد)",
+    re.I,
+)
+_SKIP_NODE_IDS = frozenset({"17752588031"})  # Gift Cards node
+
+_NODE_CAT_MAP: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"computer|laptop|tablet|monitor|ssd|ram|network|router|printer|software|mobile|phone|electron|camera|headphone|audio|smart\s*watch|kindle|كمبيوتر|لابتوب|إلكترون|هاتف|موبايل|سماعات|كاميرا", re.I), "tech"),
+    (re.compile(r"tv|television|video\s*game|playstation|xbox|nintendo|gaming|soundbar|تلفزيون|ألعاب\s*فيديو|بلايستيشن", re.I), "tv_gaming"),
+    (re.compile(r"appliance|refrigerator|washer|dishwasher|air\s*condition|oven|microwave|أجهزة\s*منزلية|ثلاجة|غسالة|مكيف", re.I), "appliances"),
+    (re.compile(r"kitchen|home|furniture|bedding|decor|vacuum|lighting|lamp|led|garden|patio|grill|منزل|مطبخ|أثاث|إضاءة|حديقة", re.I), "home_cleaning"),
+    (re.compile(r"grocery|coffee|tea|snack|beverage|food|gourmet|سوبرماركت|بقالة|قهوة|شاي", re.I), "coffee_grocery"),
+    (re.compile(r"health|household|detergent|cleaning|vitamin|medical|beauty|perfume|fragrance|skin\s*care|makeup|hair|shower|baby|diaper|stroller|صحة|منظفات|جمال|عطور|بشرة|أطفال|حفاضات", re.I), "beauty_baby"),
+    (re.compile(r"women|girl|kids|boy|fashion|dress|handbag|jewelry|أزياء|نسائي|ملابس|حقائب|مجوهرات", re.I), "fashion_women_kids"),
+    (re.compile(r"\bmen'?s?\b|shoe|sneaker|boot|watch|sunglass|رجالي|أحذية|ساعات", re.I), "fashion_men"),
+    (re.compile(r"auto|car\b|tire|motor|tool|hardware|plumbing|electrical|industrial|scientific|safety|3d\s*print|سيارات|عدد|أدوات|صناعي", re.I), "auto_tools"),
+    (re.compile(r"sport|fitness|bike|bicycle|camping|outdoor|swim|toy|lego|board\s*game|scooter|رياضة|دراجات|تخييم|ألعاب\s*ودمى", re.I), "sports_toys"),
+    (re.compile(r"book|magazine|office|stationery|paper|ink|pet|cat\b|dog\b|كتب|مكتبية|قرطاسية|حيوانات", re.I), "pets_books"),
+    (re.compile(r"music|guitar|piano|microphone|studio|art|craft|sewing|paint|موسيق|فنون|حرف|خياطة", re.I), "mi_arts"),
+]
+
 _INSTALLMENT_OR_NOISE_PROMO_RE = re.compile(
     r"(?:/\s*(?:mo(?:nth)?|yr|year)|per\s+month|\bmonthly\b|installment|instalment|\bemi\b|"
     r"0%\s*interest|at\s+\d+%\s*interest|\bx\s*[2-9]\d*\b|for\s+\d+\s*months?|"
@@ -759,19 +570,20 @@ _INSTALLMENT_OR_NOISE_PROMO_RE = re.compile(
 
 _TOP_BRANDS_RE = re.compile(
     r"\b(?:"
-    r"apple|iphone|ipad|airpods|macbook|samsung|galaxy|sony|playstation|nintendo|xbox|lg|tcl|hisense|xiaomi|huawei|honor|oneplus|google\s*pixel|nothing|"
+    r"apple|iphone|ipad|airpods|macbook|samsung|galaxy|sony|playstation|nintendo|xbox|lg|tcl|hisense|xiaomi|huawei|honor|oneplus|google\s*pixel|nothing|kindle|"
     r"asus|lenovo|thinkpad|legion|msi|hp|dell|acer|gigabyte|razer|logitech|corsair|steelseries|hyperx|keychron|elgato|8bitdo|gamesir|"
     r"anker|ugreen|baseus|spigen|belkin|sharge|aukey|sandisk|western\s*digital|wd|crucial|kingston|seagate|lexar|tp-?link|netgear|"
-    r"bose|jbl|sennheiser|marshall|beats|soundcore|shokz|garmin|casio|g-?shock|seiko|citizen|tissot|"
-    r"dyson|philips|de'?longhi|delonghi|nespresso|breville|sage|braun|oral-?b|bosch|tefal|ninja|kenwood|black\+?decker|karcher|makita|dewalt|stanley|"
-    r"shark|roborock|dreame|ecovacs|tineco|instant\s*pot|nutribullet|pyrex|joseph\s*joseph|oxo|brabantia|zwilling|wmf|bialetti|"
+    r"bose|jbl|sennheiser|marshall|beats|soundcore|shokz|garmin|casio|g-?shock|seiko|citizen|tissot|yamaha|roland|fender|shure|rode|focusrite|"
+    r"dyson|philips|hue|de'?longhi|delonghi|nespresso|breville|sage|braun|oral-?b|bosch|tefal|ninja|kenwood|black\+?decker|karcher|makita|dewalt|stanley|"
+    r"shark|roborock|dreame|ecovacs|tineco|instant\s*pot|nutribullet|pyrex|joseph\s*joseph|oxo|brabantia|zwilling|wmf|bialetti|weber|"
     r"persil|ariel|tide|finish|fairy|dettol|downy|comfort|dove|nivea|old\s*spice|pantene|garnier|neutrogena|cetaphil|cerave|la\s*roche-?posay|eucerin|bioderma|loreal|l'or[eé]al|gillette|pampers|"
+    r"royal\s*canin|purina|whiskas|pedigree|hills|faber-?castell|staedtler|cricut|brother|singer|epson|canon|nikon|fujifilm|gopro|dji|"
     r"lavazza|illy|kimbo|segafredo|starbucks|davidoff|nescafe|lindt|ferrero|lego|contigo|hydro\s*flask|yeti|"
-    r"spartan|trinx|trek|giant|shimano|schwinn|wilson|yonex|"
+    r"spartan|trinx|trek|giant|shimano|schwinn|wilson|yonex|brembo|denso|ngk|castrol|mobil\s*1|meguiar'?s|3m|70mai|viofo|"
     r"nike|adidas|puma|new\s*balance|skechers|asics|under\s*armour|timberland|crocs|clarks|dockers|birkenstock|vans|converse|reebok|"
     r"tommy\s*hilfiger|calvin\s*klein|lacoste|levi'?s|jack\s*(?:&|and)\s*jones|boss|ralph\s*lauren|mango|guess|michael\s*kors|aldo|carter'?s|chicco|graco|samsonite|american\s*tourister"
     r")\b|"
-    r"(?:أبل|آيفون|آيباد|سامسونج|سوني|بلايستيشن|نينتندو|إل\s*جي|شاومي|هواوي|لينوفو|أسوس|إتش\s*بي|ديل|"
+    r"(?:أبل|آيفون|آيباد|سامسونج|سوني|بلايستيشن|نينتندو|إل\s*جي|شاومي|هواوي|لينوفو|أسوس|إتش\s*بي|ديل|كيندل|"
     r"أنكر|يوجرين|لوجيتك|سانديسك|فيليبس|ديلونجي|براون|تيفال|بوش|نينجا|دايسون|برسيل|أريال|فينيش|فيري|ديتول|دوف|نيفيا|"
     r"نايك|أديداس|بوما|سكيتشرز|كلاركس|دوكرز|جاك\s*(?:أند|اند|&)\s*جونز|لافازا|إيلي|سيرافي)",
     re.I,
@@ -882,7 +694,7 @@ _ONLY_PRICE_LINE_RE = re.compile(
     re.I,
 )
 _COND_RE = re.compile(
-    r"(Used\s*[-–]\s*(?:Like New|Very Good|Good|Acceptable)|Open[- ]box|Renewed|Refurbished|Pre-?owned|مستعمل\s*[-–]\s*[^\n]{3,25})",
+    r"(Used\s*[-–]\s*(?:Like New|Very Good|Good|Acceptable)|Open[- ]box|Renewed|Refurbished|Pre-?owned|مستعمل\s*[-–]\s*[^\n]{3,25}|مجدد)",
     re.I,
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\ufeff\xa0]")
@@ -902,6 +714,56 @@ _OTHER_SELLER_CARD_RE = re.compile(
 def clean_text(s: str | None) -> str:
     s = _CTRL_RE.sub(" ", s or "")
     return re.sub(r"\s+", " ", s).strip()
+
+
+def infer_node_category(name: str, parent_hint: str = "", default_cat: str = "tree_subnode") -> str:
+    combined = f"{parent_hint} {name}"
+    for pat, cat in _NODE_CAT_MAP:
+        if pat.search(combined):
+            return cat
+    return default_cat
+
+
+def extract_browse_node_id(href: str) -> str:
+    if not href:
+        return ""
+    decoded = unquote(href)
+    m = _NODE_ID_RE.search(decoded)
+    if m:
+        return m.group(1)
+    try:
+        qs = parse_qs(urlparse(decoded).query)
+        for key in ("node", "rnid"):
+            vals = qs.get(key)
+            if vals and re.fullmatch(r"\d{7,13}", vals[0]):
+                return vals[0]
+    except Exception:
+        pass
+    return ""
+
+
+def parse_discovered_nodes(raw_links: list[dict], parent_dept: str = "", default_cat: str = "tree_subnode") -> list[dict]:
+    found: dict[str, dict] = {}
+    for row in raw_links or []:
+        href = (row.get("href") or "").strip()
+        name = clean_text(row.get("text"))
+        if not href or len(name) < 3 or len(name) > 75:
+            continue
+        if _SKIP_NODE_TEXT_RE.search(name):
+            continue
+        nid = extract_browse_node_id(href)
+        if not nid or nid in _SKIP_NODE_IDS:
+            continue
+        if nid not in found:
+            cat = infer_node_category(name, parent_dept, default_cat)
+            found[nid] = {
+                "node_id": nid,
+                "name": name,
+                "parent_dept": parent_dept[:60],
+                "category": cat,
+                "url": f"{BASE_URL}/s?rh=n%3A{nid}&s=review-rank",
+            }
+    return list(found.values())
 
 
 def format_time_ago(ts: float | None, now: float) -> str:
@@ -1334,7 +1196,8 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
     if not bank_promo:
         bank_promo = extract_bank_promo_from_text(raw_text)
 
-    cond = _COND_RE.search(text)
+    cond_m = _COND_RE.search(text)
+    condition = clean_text(cond_m.group(1)) if cond_m else ("Renewed" if target.kind == "renewed" else "")
     image = raw.get("image") or ""
     seller_name, sold_by_amz = detect_seller_from_card(raw_text, target.kind)
 
@@ -1348,7 +1211,7 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
         price=price,
         old_price=old_price if (old_price and price and old_price > price) else None,
         discount_pct=discount,
-        condition=clean_text(cond.group(1)) if cond else "",
+        condition=condition,
         image=image if image.startswith("http") else "",
         seller_name=seller_name,
         sold_by_amazon=sold_by_amz,
@@ -1415,7 +1278,7 @@ def parse_watch_card(raw: dict) -> WatchItem | None:
 
 
 # --------------------------------------------------------------------------- #
-# Persistence: SQLite (backward-compatible + 24h Market Comparison Cache)
+# Persistence: SQLite (backward-compatible + Dynamic `category_nodes` Tree)
 # --------------------------------------------------------------------------- #
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS products (
@@ -1444,6 +1307,18 @@ CREATE TABLE IF NOT EXISTS market_cache (
     confidence TEXT,
     note TEXT
 );
+CREATE TABLE IF NOT EXISTS category_nodes (
+    node_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    parent_dept TEXT,
+    category TEXT,
+    url TEXT,
+    discovered_ts REAL NOT NULL,
+    last_crawled_ts REAL DEFAULT 0,
+    crawl_count INTEGER DEFAULT 0,
+    fail_count INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_catnodes_crawl ON category_nodes(fail_count, last_crawled_ts);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -1469,6 +1344,68 @@ class Store:
 
     def get(self, key: str):
         return self.db.execute("SELECT * FROM products WHERE key=?", (key,)).fetchone()
+
+    def count_nodes(self) -> int:
+        row = self.db.execute("SELECT COUNT(*) AS c FROM category_nodes WHERE fail_count < 3").fetchone()
+        return int(row["c"]) if row else 0
+
+    def upsert_nodes(self, nodes: list[dict], now: float) -> int:
+        added = 0
+        for n in nodes:
+            cur = self.db.execute(
+                """INSERT INTO category_nodes(node_id, name, parent_dept, category, url, discovered_ts)
+                   VALUES(?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(node_id) DO UPDATE SET
+                     name = CASE WHEN length(excluded.name) > length(category_nodes.name) THEN excluded.name ELSE category_nodes.name END,
+                     parent_dept = COALESCE(NULLIF(category_nodes.parent_dept, ''), excluded.parent_dept),
+                     category = CASE WHEN category_nodes.category = 'tree_subnode' THEN excluded.category ELSE category_nodes.category END""",
+                (n["node_id"], n["name"], n["parent_dept"], n["category"], n["url"], now),
+            )
+            if cur.rowcount > 0:
+                added += 1
+        return added
+
+    def pick_next_subnodes(self, limit: int) -> list[sqlite3.Row]:
+        """Pick least-recently-crawled sub-nodes while preferring distinct category buckets."""
+        rows = self.db.execute(
+            """SELECT * FROM category_nodes
+               WHERE fail_count < 3
+               ORDER BY last_crawled_ts ASC, discovered_ts ASC
+               LIMIT ?""",
+            (max(limit * 8, 24),),
+        ).fetchall()
+        chosen: list[sqlite3.Row] = []
+        used_cats: set[str] = set()
+        for r in rows:
+            if len(chosen) >= limit:
+                break
+            cat = str(r["category"] or "tree_subnode")
+            if cat not in used_cats:
+                chosen.append(r)
+                used_cats.add(cat)
+        if len(chosen) < limit:
+            chosen_ids = {str(r["node_id"]) for r in chosen}
+            for r in rows:
+                if len(chosen) >= limit:
+                    break
+                if str(r["node_id"]) not in chosen_ids:
+                    chosen.append(r)
+                    chosen_ids.add(str(r["node_id"]))
+        return chosen
+
+    def mark_node_crawled(self, node_id: str, now: float, ok: bool) -> None:
+        if not node_id:
+            return
+        if ok:
+            self.db.execute(
+                "UPDATE category_nodes SET last_crawled_ts=?, crawl_count=crawl_count+1, fail_count=0 WHERE node_id=?",
+                (now, node_id),
+            )
+        else:
+            self.db.execute(
+                "UPDATE category_nodes SET last_crawled_ts=?, fail_count=fail_count+1 WHERE node_id=?",
+                (now, node_id),
+            )
 
     def watch_get(self, key: str):
         return self.db.execute("SELECT * FROM watchlist WHERE key=?", (key,)).fetchone()
@@ -1667,7 +1604,6 @@ def _extract_json_obj(text: str | None) -> dict | None:
 
 
 def load_local_competitor_index(exclude_db: str, now: float) -> list[dict]:
-    """Layer 1: Safely read Noon / Carrefour SQLite DBs in the same repo (read-only, 0ms, zero blocks)."""
     excluded = {
         os.path.abspath(exclude_db),
         os.path.abspath("deals.db"),
@@ -1785,56 +1721,48 @@ def apply_market_comparison(d: Deal, store_name: str, market_price: float | None
         d.market_overpriced = True
 
 
-def verify_market_prices(
-    cfg: Config,
-    store: Store,
-    deals: list[Deal],
-    now: float,
-    local_index: list[dict],
-    urgent_keys: set[str],
-    max_live_calls: int | None = None,
-    client=None,
-) -> int:
-    """Verify deals against Noon & UAE market using 24h cache + Search Grounding. Returns live_calls used."""
-    if not cfg.market_check_enabled or not deals:
-        return 0
+class MarketVerifier:
+    def __init__(self, cfg: Config, store: Store, local_index: list[dict], client):
+        self.cfg = cfg
+        self.store = store
+        self.local_index = local_index
+        self.client = client
+        self.model_name = cfg.market_check_model or cfg.gemini_model
+        self.live_calls = 0
+        self.cache_hits = 0
+        self.matched = 0
+        self.overpriced_cnt = 0
+        self.search_disabled = False
 
-    budget = cfg.max_market_checks if max_live_calls is None else max(0, max_live_calls)
-    client = client or genai.Client(api_key=cfg.gemini_api_key)
-    model_name = cfg.market_check_model or cfg.gemini_model
-    live_calls = 0
-    cache_hits = 0
-    matched = 0
-    overpriced_cnt = 0
-    search_disabled = False
-
-    for d in deals:
+    def check_deal(self, d: Deal, now: float, is_urgent: bool = False) -> None:
+        if not self.cfg.market_check_enabled:
+            return
         amz_p = d.effective_price if d.effective_price is not None else d.price
         if not amz_p or amz_p < 25.0:
-            continue
+            return
 
-        is_urg = d.key in urgent_keys
-
-        cached = store.market_cache_get(d.key, now, ttl_hours=cfg.market_cache_hours)
+        cached = self.store.market_cache_get(d.key, now, ttl_hours=self.cfg.market_cache_hours)
         if cached is not None:
-            cache_hits += 1
+            self.cache_hits += 1
             if cached["confidence"] == "high" and cached["market_price"]:
-                apply_market_comparison(d, cached["store_name"] or "", float(cached["market_price"]), cached["note"] or "", is_urg)
+                apply_market_comparison(
+                    d, cached["store_name"] or "", float(cached["market_price"]), cached["note"] or "", is_urgent
+                )
                 if d.market_price:
-                    matched += 1
+                    self.matched += 1
                 if d.market_overpriced:
-                    overpriced_cnt += 1
-            continue
+                    self.overpriced_cnt += 1
+            return
 
-        if search_disabled or live_calls >= budget:
-            continue
+        if self.search_disabled or self.live_calls >= self.cfg.max_market_checks:
+            return
 
-        hints = find_local_competitor_hints(d.title, local_index)
+        hints = find_local_competitor_hints(d.title, self.local_index)
         hints_block = ""
         if hints:
             hints_block = "\nLocal UAE competitor DB hints (verify exact match before using):\n" + json.dumps(hints, ensure_ascii=False)
 
-        cond_label = f"Used/Renewed ({d.condition})" if (d.kind == "warehouse" or d.condition) else "Brand New"
+        cond_label = f"Used/Renewed ({d.condition})" if (d.kind in ("warehouse", "renewed") or d.condition) else "Brand New"
         prompt = f"""Find the current regular retail price in AED in the UAE for the EXACT same product below, checking Noon UAE (noon.com/uae-en) FIRST, then Carrefour UAE, Sharaf DG, Jumbo, or LuLu UAE.
 
 Product: {d.title}
@@ -1852,9 +1780,9 @@ Respond ONLY with this JSON object and nothing else:
 {{"found": true/false, "store": "نون الإمارات"|"كارفور الإمارات"|"شرف دي جي"|"جامبو"|"لولو الإمارات", "price_aed": 0.0, "confidence": "high"|"medium"|"low", "note": "ملاحظة عربية قصيرة أقل من 60 حرف"}}"""
 
         try:
-            live_calls += 1
-            resp = client.models.generate_content(
-                model=model_name,
+            self.live_calls += 1
+            resp = self.client.models.generate_content(
+                model=self.model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     tools=[types.Tool(google_search=types.GoogleSearch())],
@@ -1867,33 +1795,35 @@ Respond ONLY with this JSON object and nothing else:
                 m_store = clean_text(str(data.get("store") or "سوق الإمارات"))[:40]
                 m_note = clean_text(str(data.get("note") or ""))[:90]
                 if m_price and m_price > 0:
-                    apply_market_comparison(d, m_store, m_price, m_note, is_urg)
-                    if not cfg.dry_run:
-                        store.market_cache_set(d.key, now, m_store, m_price if d.market_price else None, "high" if d.market_price else "low", m_note)
+                    apply_market_comparison(d, m_store, m_price, m_note, is_urgent)
+                    if not self.cfg.dry_run:
+                        self.store.market_cache_set(
+                            d.key, now, m_store, m_price if d.market_price else None,
+                            "high" if d.market_price else "low", m_note,
+                        )
                     if d.market_price:
-                        matched += 1
+                        self.matched += 1
                     if d.market_overpriced:
-                        overpriced_cnt += 1
-                elif not cfg.dry_run:
-                    store.market_cache_set(d.key, now, "", None, "none", "")
+                        self.overpriced_cnt += 1
+                elif not self.cfg.dry_run:
+                    self.store.market_cache_set(d.key, now, "", None, "none", "")
             else:
-                if not cfg.dry_run:
-                    store.market_cache_set(d.key, now, "", None, "none", "")
-            time.sleep(0.5)
+                if not self.cfg.dry_run:
+                    self.store.market_cache_set(d.key, now, "", None, "none", "")
+            time.sleep(0.4)
         except Exception as e:
             err_s = str(e).lower()
             log.warning("Live market check skipped for %s: %s", d.key, e)
             if any(k in err_s for k in ("not supported", "quota", "429", "403", "permission", "invalid_argument")):
-                log.warning("Disabling live market search for this batch to keep workflow healthy.")
-                search_disabled = True
+                log.warning("Disabling live market search for the remainder of this run to keep workflow healthy.")
+                self.search_disabled = True
 
-    if not cfg.dry_run:
-        store.commit()
-    log.info(
-        "UAE Market Verifier -> live_checks: %d | cache_hits: %d | verified_matches: %d | overpriced_filtered: %d",
-        live_calls, cache_hits, matched, overpriced_cnt,
-    )
-    return live_calls
+    def log_summary(self) -> None:
+        if self.cfg.market_check_enabled:
+            log.info(
+                "UAE Market Verifier -> live_checks: %d | cache_hits: %d | verified_matches: %d | overpriced_filtered: %d",
+                self.live_calls, self.cache_hits, self.matched, self.overpriced_cnt,
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -1954,13 +1884,12 @@ def pick_diverse(
 
 
 def detect_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
-    """Pre-enrichment dual radar: returns ('glitch' | 'big_savings' | '', reason)."""
     if d.price is None or d.price <= 0:
         return "", ""
     if "acceptable" in d.condition.lower():
         return "", ""
 
-    # --- Tier 1: Price Glitch Radar (Extreme Plunge >= 45% or Explicit >= 65%) ---
+    # Tier 1: Price Glitch Radar (🚨🚨)
     if (d.instant_drop_pct or 0) >= cfg.glitch_drop_pct and (d.last_price or 0) >= 35:
         return "glitch", f"انهيار مفاجئ بنسبة {d.instant_drop_pct:g}% عن آخر رصد (كان AED {d.last_price:,.2f})"
 
@@ -1982,7 +1911,7 @@ def detect_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
     if eff_pct >= cfg.glitch_explicit_pct and ref_before >= 100:
         return "glitch", f"خصم استثنائي {eff_pct:g}% (من AED {ref_before:,.2f} إلى AED {d.price:,.2f})"
 
-    # --- Tier 2: Big-Savings Radar (>=35% DB drop OR >=25% DB drop with >=500 AED saved) ---
+    # Tier 2: Big-Savings Radar (💥💰⚡)
     if d.last_price and d.last_price > d.price:
         saved_last = round(d.last_price - d.price, 2)
         if (d.instant_drop_pct or 0) >= cfg.savings_radar_drop_pct and d.last_price >= 50:
@@ -2012,7 +1941,6 @@ def detect_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
 
 
 def confirm_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
-    """Post-enrichment strict verification for BOTH Price Glitch Radar & Big-Savings Radar."""
     if d.price is None or d.price <= 0:
         return "", ""
     if d.in_stock is False:
@@ -2021,10 +1949,10 @@ def confirm_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
         return "", ""
     if d.rating is not None and d.rating < 3.6 and (d.reviews_count or 0) >= 10:
         return "", ""
-    if cfg.amazon_only and d.kind != "warehouse" and d.sold_by_amazon is False:
+    if cfg.amazon_only and d.kind != "warehouse" and d.sold_by_amazon is not True:
         return "", ""
 
-    # --- Tier 1: Price Glitch Radar (🚨🚨) ---
+    # Tier 1: Price Glitch Radar (🚨🚨)
     if (d.instant_drop_pct or 0) >= cfg.glitch_drop_pct and (d.last_price or 0) >= 35:
         return "glitch", f"انهيار موثّق بنسبة {d.instant_drop_pct:g}% عن آخر رصد (كان AED {d.last_price:,.2f})"
 
@@ -2055,7 +1983,7 @@ def confirm_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
     if eff_pct >= cfg.glitch_explicit_pct and ref_before >= 100 and trusted_listing:
         return "glitch", f"خصم استثنائي موثّق {eff_pct:g}% (توفير AED {(ref_before - d.price):,.2f})"
 
-    # --- Tier 2: Big-Savings Radar (💥💰⚡) ---
+    # Tier 2: Big-Savings Radar (💥💰⚡)
     if d.last_price and d.last_price > d.price:
         saved_last = round(d.last_price - d.price, 2)
         if (d.instant_drop_pct or 0) >= cfg.savings_radar_drop_pct and d.last_price >= 50:
@@ -2090,7 +2018,6 @@ def confirm_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
             f"(-{d.variant_drop_pct:g}%) عن باقي الخيارات"
         )
 
-    # First-seen or DB-supported high-ticket explicit drop (>=30% & >=500 AED saved on trusted listing)
     if eff_pct >= 30.0 and ref_before > d.price and (ref_before - d.price) >= cfg.savings_radar_min_aed and trusted_listing:
         db_contradicts = d.db_samples >= 2 and d.year_median is not None and d.price > d.year_median * 0.85
         if not db_contradicts:
@@ -2100,7 +2027,7 @@ def confirm_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
 
 
 def is_value_gem_candidate(d: Deal, cfg: Config) -> bool:
-    if d.price is None or d.price < 15.0:
+    if d.price is None or d.price < 12.0:
         return False
     if cfg.amazon_only and d.kind != "warehouse" and d.sold_by_amazon is False:
         return False
@@ -2112,16 +2039,19 @@ def is_value_gem_candidate(d: Deal, cfg: Config) -> bool:
     branded = has_reputable_brand(d.title)
     strong_rating = (d.rating or 0) >= 4.3 and (d.reviews_count or 0) >= 40
 
+    if d.kind == "bazaar":
+        return d.price <= 35.0 and ((d.rating or 0) >= 4.3 and (d.reviews_count or 0) >= 30 or branded)
     if d.kind == "under_100" and d.price <= 100.0 and (branded or strong_rating):
         return True
     if d.kind == "fashion_clearance" and branded and (d.price <= 160.0 or d.has_variant_spread):
         return True
-    if d.category in ("tech", "tv_gaming", "coffee_grocery", "home_cleaning", "bikes_books", "global_store"):
-        if branded or strong_rating:
-            return True
+    if d.kind in ("renewed", "subscribe_save", "subnode") and (branded or strong_rating):
+        return True
     if d.has_variant_spread and branded:
         return True
     if 15.0 <= d.price <= 250.0 and (branded or strong_rating):
+        return True
+    if branded and (d.rating or 0) >= 4.1:
         return True
     return False
 
@@ -2160,7 +2090,15 @@ def is_candidate(d: Deal, cfg: Config) -> bool:
         if d.price < 70.0 and (d.discount_pct or 0) < 20:
             return False
         return True
-    if d.kind in ("coupons", "outlet"):
+    if d.kind == "renewed":
+        if d.price < 150.0:
+            return False
+        return bool((d.savings_pct or d.discount_pct or 0) >= 12 or has_reputable_brand(d.title) or d.is_all_time_low)
+    if d.kind == "bazaar":
+        if _JUNK_GEM_RE.search(d.title) or d.price > 45.0:
+            return False
+        return bool((d.savings_pct or d.discount_pct or 0) >= 18 or ((d.rating or 0) >= 4.3 and (d.reviews_count or 0) >= 35))
+    if d.kind in ("coupons", "outlet", "subscribe_save"):
         if _JUNK_GEM_RE.search(d.title):
             return False
         return True
@@ -2184,7 +2122,7 @@ def is_candidate(d: Deal, cfg: Config) -> bool:
         if (d.instant_drop_pct or 0) >= 7 or d.is_all_time_low:
             return True
         return False
-    if d.kind in ("tracked_search", "global_store"):
+    if d.kind in ("tracked_search", "global_store", "subnode"):
         if d.coupon or d.is_all_time_low or d.has_variant_spread:
             return True
         if (d.savings_pct or d.discount_pct or 0) >= cfg.tracked_min_discount:
@@ -2268,7 +2206,7 @@ def candidate_priority(d: Deal) -> float:
 
 
 # --------------------------------------------------------------------------- #
-# Scraping + Variant/Size Scanner + Numbered Pagination
+# Scraping + Dynamic Tree Harvesting + Zero-Delay Enrichment
 # --------------------------------------------------------------------------- #
 CARD_SELECTOR = (
     '[data-testid="product-card"], '
@@ -2281,6 +2219,55 @@ CARD_SELECTOR = (
 )
 
 WATCHLIST_SELECTOR = 'li[data-itemid], div[data-itemid], .g-item-sortable'
+
+JS_EXTRACT_DIRECTORY_NODES = r"""
+() => {
+  const out = [];
+  const seen = new Set();
+  const blocks = document.querySelectorAll('.fsdDeptBox, .fsdColumn, #siteDirectory, main, #a-page');
+  const root = blocks.length ? document : document;
+  root.querySelectorAll('a[href*="node="], a[href*="rh=n"]').forEach(a => {
+    const href = a.getAttribute('href') || '';
+    const text = (a.innerText || a.textContent || '').trim();
+    if (!href || text.length < 3 || text.length > 75) return;
+    if (href.includes('/dp/') || href.includes('/gp/product/')) return;
+    const key = href + '|' + text;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({ href, text });
+    }
+  });
+  return out.slice(0, 600);
+}
+"""
+
+JS_EXTRACT_SIDEBAR_NODES = r"""
+() => {
+  const out = [];
+  const seen = new Set();
+  const selectors = [
+    '#departments a[href*="rh=n"]',
+    '#departments a[href*="node="]',
+    '#n-title + ul a[href*="rh=n"]',
+    'div[id*="s-refinements"] ul a[href*="rh=n"]',
+    '.apb-browse-refinements a[href*="node="]',
+    '.apb-browse-refinements a[href*="rh=n"]',
+    '._p13n-zg-nav-tree-all_style_zg-browse-item__1rdKf a',
+  ].join(', ');
+  document.querySelectorAll(selectors).forEach(a => {
+    const href = a.getAttribute('href') || '';
+    const text = (a.innerText || a.textContent || '').trim();
+    if (!href || text.length < 3 || text.length > 70) return;
+    if (href.includes('/dp/')) return;
+    const key = href + '|' + text;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({ href, text });
+    }
+  });
+  return out.slice(0, 80);
+}
+"""
 
 JS_EXTRACT = r"""
 els => els.map(e => {
@@ -2518,6 +2505,35 @@ def is_blocked(page) -> bool:
         return False
 
 
+def refresh_site_directory_tree(page, store: Store, cfg: Config, now: float) -> None:
+    """Seed & refresh the dynamic sub-category tree from /gp/site-directory every TREE_REFRESH_DAYS."""
+    if not cfg.tree_discovery_enabled:
+        return
+    last_ts = float(store.meta_get("tree_last_refresh_ts") or 0)
+    node_count = store.count_nodes()
+    if node_count >= 25 and (now - last_ts) < cfg.tree_refresh_days * 86400:
+        return
+    try:
+        log.info("Refreshing Amazon.ae full sub-category tree from /gp/site-directory (current nodes: %d)...", node_count)
+        resp = page.goto(f"{BASE_URL}/gp/site-directory", timeout=35_000, wait_until="domcontentloaded")
+        if resp is not None and resp.status >= 400:
+            return
+        if is_blocked(page):
+            log.warning("Blocked while refreshing /gp/site-directory; will retry next run.")
+            return
+        page.wait_for_timeout(1200)
+        raw_links = page.evaluate(JS_EXTRACT_DIRECTORY_NODES)
+        nodes = parse_discovered_nodes(raw_links, parent_dept="site-directory", default_cat="tree_subnode")
+        if nodes:
+            if not cfg.dry_run:
+                store.upsert_nodes(nodes, now)
+                store.meta_set("tree_last_refresh_ts", now)
+                store.commit()
+            log.info("Site Directory tree updated: %d valid Browse Nodes harvested (total active: %d).", len(nodes), store.count_nodes())
+    except Exception as e:
+        log.warning("Site Directory tree refresh skipped: %s", e)
+
+
 def collect_cards(
     page,
     want: int,
@@ -2527,11 +2543,11 @@ def collect_cards(
 ) -> list[dict]:
     collected: dict[str, dict] = {}
     if is_infinite:
-        max_rounds, scroll_step, max_stale = 80, 950, 5
+        max_rounds, scroll_step, max_stale = 70, 950, 5
     elif fast_paginated:
         max_rounds, scroll_step, max_stale = 7, 1900, 2
     else:
-        max_rounds, scroll_step, max_stale = 18, 1500, 3
+        max_rounds, scroll_step, max_stale = 16, 1500, 3
     stale = 0
 
     for round_idx in range(max_rounds):
@@ -2569,7 +2585,7 @@ def collect_cards(
                     if more_btn.count() > 0 and more_btn.is_visible():
                         more_btn.scroll_into_view_if_needed(timeout=2000)
                         more_btn.click(timeout=3000)
-                        page.wait_for_timeout(1600)
+                        page.wait_for_timeout(1500)
                         stale = 0
                         continue
                 except Exception:
@@ -2584,7 +2600,7 @@ def collect_cards(
         if fast_paginated:
             wait_ms = random.randint(400, 650)
         else:
-            wait_ms = random.randint(1100, 1500) if stale > 0 else random.randint(650, 950)
+            wait_ms = random.randint(1050, 1450) if stale > 0 else random.randint(600, 900)
         page.wait_for_timeout(wait_ms)
 
     return list(collected.values())
@@ -2667,12 +2683,14 @@ def find_next_page_url(page, next_page_num: int) -> str | None:
         return None
 
 
-def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] | None:
+def fetch_target(page, target: Target, cfg: Config, debug: bool) -> tuple[list[dict] | None, list[dict]]:
+    """Fetch product cards + opportunistically harvest sub-category sidebar nodes on page 1 (zero extra loads)."""
     all_rows: dict[str, dict] = {}
+    harvested_nodes: list[dict] = []
     current_url = target.url
-    is_infinite = target.kind in ("deals", "coupons", "outlet")
+    is_infinite = target.kind in ("deals", "coupons", "outlet", "bazaar", "subscribe_save")
     is_search_page = target.kind in (
-        "tracked_search", "warehouse", "fashion_clearance", "under_100", "global_store"
+        "tracked_search", "warehouse", "renewed", "fashion_clearance", "under_100", "global_store", "subnode"
     )
 
     for page_num in range(1, target.max_pages + 1):
@@ -2689,6 +2707,19 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] |
                     page.wait_for_selector(CARD_SELECTOR, timeout=20_000)
                 except PWTimeout:
                     raise ScrapeError("no product cards appeared")
+
+                # Zero-cost opportunistic harvesting of deeper sub-category Browse Nodes on page 1
+                if page_num == 1 and cfg.tree_discovery_enabled and target.kind in (
+                    "tracked_search", "fashion_clearance", "bestsellers", "subnode"
+                ):
+                    try:
+                        raw_side = page.evaluate(JS_EXTRACT_SIDEBAR_NODES)
+                        harvested_nodes = parse_discovered_nodes(
+                            raw_side, parent_dept=target.name, default_cat=target.category
+                        )
+                    except Exception:
+                        pass
+
                 if target.kind == "deals":
                     want = cfg.max_deals_items
                 elif target.kind == "coupons":
@@ -2718,7 +2749,7 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] |
                     time.sleep(random.uniform(3, 6) * attempt)
 
         if not loaded:
-            return list(all_rows.values()) if all_rows else None
+            return (list(all_rows.values()) if all_rows else None), harvested_nodes
 
         if page_num < target.max_pages:
             try:
@@ -2733,8 +2764,8 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> list[dict] |
             current_url = next_url
             time.sleep(random.uniform(1.0, 2.2))
 
-    log.info("%s: %d total cards collected", target.name, len(all_rows))
-    return list(all_rows.values())
+    log.info("%s: %d cards collected (sidebar sub-nodes: %d)", target.name, len(all_rows), len(harvested_nodes))
+    return list(all_rows.values()), harvested_nodes
 
 
 def fetch_watchlist(page, url: str, cfg: Config, debug: bool) -> list[WatchItem]:
@@ -2816,123 +2847,170 @@ def analyze_variants(d: Deal, raw_variants: list[dict], cfg: Config) -> None:
         )
 
 
-def enrich_candidates(context, candidates: list[Deal], snapshots: dict[str, dict], cfg: Config) -> None:
-    urgent = [d for d in candidates if d.is_potential_glitch]
-    others = [d for d in candidates if not d.is_potential_glitch]
-    rem = max(0, cfg.max_enrich_items - len(urgent))
-    to_enrich = urgent[: cfg.max_enrich_items] + pick_diverse(others, rem, cat_fn=lambda d: d.category)
-    if not to_enrich:
-        return
-
-    cat_counts: dict[str, int] = {}
-    for d in to_enrich:
-        cat_counts[d.category] = cat_counts.get(d.category, 0) + 1
-    log.info("Enriching %d diverse candidates across categories: %s", len(to_enrich), cat_counts)
-
-    page = context.new_page()
-    page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-    page.route(
-        "**/*",
-        lambda route: route.abort()
-        if route.request.resource_type in ("image", "font", "media", "stylesheet")
-        else route.continue_(),
-    )
-    enriched_count = 0
-    variant_steals = 0
+def enrich_single_deal(page, d: Deal, snap: dict | None, cfg: Config) -> str:
+    if d.enriched:
+        return "ok"
     try:
-        for d in to_enrich:
-            try:
-                resp = page.goto(d.url, timeout=22_000, wait_until="domcontentloaded")
-                if resp is not None and resp.status >= 400:
-                    continue
-                if is_blocked(page):
-                    log.warning("Hit block/captcha during product enrichment; stopping enrichment gracefully.")
-                    break
-                info = page.evaluate(JS_EXTRACT_PRODUCT_DETAILS)
+        resp = page.goto(d.url, timeout=22_000, wait_until="domcontentloaded")
+        if resp is not None and resp.status >= 400:
+            return "skipped"
+        if is_blocked(page):
+            return "blocked"
+        info = page.evaluate(JS_EXTRACT_PRODUCT_DETAILS)
 
-                d.in_stock = not bool(info.get("outOfStock"))
+        d.in_stock = not bool(info.get("outOfStock"))
 
-                real_title = clean_text(info.get("title"))
-                if real_title and not is_noise_title(real_title):
-                    d.title = real_title[:160]
+        real_title = clean_text(info.get("title"))
+        if real_title and not is_noise_title(real_title):
+            d.title = real_title[:160]
 
-                seller = clean_text(info.get("seller"))
-                shipped = clean_text(info.get("shippedBy"))
-                if seller:
-                    d.seller_name = seller[:80]
-                    d.sold_by_amazon = is_amazon_seller_name(seller)
-                if shipped:
-                    d.shipped_by = shipped[:60]
+        seller = clean_text(info.get("seller"))
+        shipped = clean_text(info.get("shippedBy"))
+        if seller:
+            d.seller_name = seller[:80]
+            d.sold_by_amazon = is_amazon_seller_name(seller)
+        if shipped:
+            d.shipped_by = shipped[:60]
 
-                rating = parse_rating(info.get("ratingText"))
-                reviews = parse_int(info.get("reviewsText"))
-                if rating is not None:
-                    d.rating = rating
-                if reviews is not None:
-                    d.reviews_count = reviews
+        rating = parse_rating(info.get("ratingText"))
+        reviews = parse_int(info.get("reviewsText"))
+        if rating is not None:
+            d.rating = rating
+        if reviews is not None:
+            d.reviews_count = reviews
 
-                p_new = parse_price(info.get("price"))
-                p_old = parse_price(info.get("oldPrice"))
-                page_verified = bool(real_title or p_new)
+        p_new = parse_price(info.get("price"))
+        p_old = parse_price(info.get("oldPrice"))
+        page_verified = bool(real_title or p_new)
 
-                raw_coupon = clean_coupon(info.get("coupon") or "")
-                raw_bank = clean_coupon(info.get("bankPromo") or "")
-                if page_verified:
-                    d.coupon = ""
-                    if raw_coupon:
-                        if is_bank_promo(raw_coupon):
-                            if not raw_bank:
-                                raw_bank = raw_coupon
-                        elif not is_installment_or_cashback(raw_coupon):
-                            d.coupon = raw_coupon
-                if raw_bank and is_bank_promo(raw_bank):
-                    d.bank_promo = raw_bank
+        raw_coupon = clean_coupon(info.get("coupon") or "")
+        raw_bank = clean_coupon(info.get("bankPromo") or "")
+        if page_verified:
+            d.coupon = ""
+            if raw_coupon:
+                if is_bank_promo(raw_coupon):
+                    if not raw_bank:
+                        raw_bank = raw_coupon
+                elif not is_installment_or_cashback(raw_coupon):
+                    d.coupon = raw_coupon
+        if raw_bank and is_bank_promo(raw_bank):
+            d.bank_promo = raw_bank
 
-                if p_new and p_new > 0:
-                    d.price = p_new
-                if p_old and d.price and p_old > d.price:
-                    d.old_price = p_old
-                    d.discount_pct = round((1 - d.price / p_old) * 100, 1)
-                elif d.old_price and d.price and d.old_price <= d.price:
-                    d.old_price = None
-                    d.discount_pct = None
+        if p_new and p_new > 0:
+            d.price = p_new
+        if p_old and d.price and p_old > d.price:
+            d.old_price = p_old
+            d.discount_pct = round((1 - d.price / p_old) * 100, 1)
+        elif d.old_price and d.price and d.old_price <= d.price:
+            d.old_price = None
+            d.discount_pct = None
 
-                analyze_variants(d, info.get("variants") or [], cfg)
-                if d.cheapest_variant:
-                    variant_steals += 1
+        analyze_variants(d, info.get("variants") or [], cfg)
 
-                snap = snapshots.get(d.key)
-                if snap:
-                    apply_snapshot_stats(d, snap, cfg)
-                else:
-                    recompute_savings(d)
+        if snap:
+            apply_snapshot_stats(d, snap, cfg)
+        else:
+            recompute_savings(d)
 
-                enriched_count += 1
-                time.sleep(random.uniform(0.55, 1.1))
-            except Exception as e:
-                log.debug("Enrich skipped for %s: %s", d.key, e)
-    finally:
-        page.close()
-    log.info("Enriched %d/%d candidates (%d hidden size/variant drops found).", enriched_count, len(to_enrich), variant_steals)
+        d.enriched = True
+        return "ok"
+    except Exception as e:
+        log.debug("Enrich skipped for %s: %s", d.key, e)
+        return "skipped"
+
+
+class ZeroDelayDispatcher:
+    def __init__(self, cfg: Config, store: Store, tg: Telegram, market_verifier: MarketVerifier):
+        self.cfg = cfg
+        self.store = store
+        self.tg = tg
+        self.market_verifier = market_verifier
+        self.sent_glitches = 0
+        self.sent_big_savings = 0
+        self.cat_counts: dict[str, int] = {}
+        self.handled_keys: set[str] = set()
+        self.suppressed_keys: set[str] = set()
+
+    @property
+    def total_sent(self) -> int:
+        return self.sent_glitches + self.sent_big_savings
+
+    def can_send(self, category: str) -> bool:
+        if self.total_sent >= self.cfg.max_glitch_alerts:
+            return False
+        if self.cat_counts.get(category, 0) >= 2:
+            return False
+        return True
+
+    def try_dispatch(self, d: Deal, prev, now: float) -> bool:
+        if d.key in self.handled_keys or not self.can_send(d.category):
+            return False
+        if not should_review(prev, d, now, self.cfg):
+            return False
+
+        r_kind, verified_reason = confirm_radar_signal(d, self.cfg)
+        if not r_kind:
+            d.is_potential_glitch = False
+            d.radar_kind = ""
+            return False
+
+        d.is_potential_glitch = True
+        d.radar_kind = r_kind
+        d.glitch_reason = verified_reason
+
+        self.market_verifier.check_deal(d, now, is_urgent=True)
+        self.store.record_price(d, now)
+
+        if self.cfg.drop_if_overpriced and d.market_overpriced:
+            log.info(
+                "Zero-Delay Shield suppressed %s %s (Amazon AED %.2f > %s AED %.2f)",
+                r_kind, d.key, d.effective_price or d.price or 0, d.market_store, d.market_price or 0,
+            )
+            self.handled_keys.add(d.key)
+            self.suppressed_keys.add(d.key)
+            if not self.cfg.dry_run:
+                self.store.mark_reviewed(d.key, d.effective_price or d.price, now)
+                self.store.commit()
+            return True
+
+        if self.tg.send_deal(d, None, now, radar_kind=r_kind):
+            self.handled_keys.add(d.key)
+            self.cat_counts[d.category] = self.cat_counts.get(d.category, 0) + 1
+            if r_kind == "glitch":
+                self.sent_glitches += 1
+            else:
+                self.sent_big_savings += 1
+            log.info(
+                "ZERO-DELAY DISPATCH [%s] sent immediately: %s (AED %.2f)",
+                r_kind.upper(), d.title[:70], d.effective_price or d.price or 0,
+            )
+            if not self.cfg.dry_run:
+                alerted_price = d.effective_price if d.effective_price is not None else d.price
+                self.store.mark_alerted(d.key, alerted_price, now)
+                self.store.commit()
+            time.sleep(0.9)
+            return True
+
+        return False
 
 
 # --------------------------------------------------------------------------- #
-# Gemini review — Multi-Category UAE Market Trader & Value-for-Money Pro
+# Gemini review — Full-Catalog 22-Department UAE Market Trader
 # --------------------------------------------------------------------------- #
 def build_system_prompt(cfg: Config) -> str:
-    return f"""You are a sharp, seasoned UAE market buyer, reseller, and value-for-money expert evaluating diverse Amazon.ae listings (prices in AED).
-Think like a smart trader who knows real UAE mall/retail/Noon/Carrefour/brand-website prices across ALL 12 categories and spots BOTH genuine discounts AND underpriced high-value gems — EVEN WHEN Amazon shows NO discount badge!
+    return f"""You are a sharp, seasoned UAE market buyer, reseller, and value-for-money expert evaluating Amazon.ae listings across ALL 22 official departments & special storefronts (prices in AED).
+Think like a smart trader who knows real UAE mall/retail/Noon/Carrefour/Sharaf DG/brand-website prices and spots BOTH genuine discounts AND underpriced high-value gems — EVEN WHEN Amazon shows NO discount badge!
 
-UAE Market Benchmarks across Categories:
-1. Tech (Laptops, Smartphones, Tablets, Monitors, SSDs, Chargers, Audio): Evaluate specs-to-price (CPU/RAM/GPU/OLED/storage/wattage). 65W-100W GaN chargers <75 AED, 1TB branded SSDs <210 AED, flagship phones/laptops/monitors at real drops or below UAE retail -> 7-10/10!
-2. TVs & Video Games: 4K QLED/OLED/Mini-LED TVs, Soundbars, PS5/Nintendo/Xbox consoles, controllers & popular games below typical UAE street price -> 7-10/10.
-3. Amazon Warehouse / Resale (Used/Open-box): "Like New" or "Very Good" branded electronics, coffee machines, vacuums, headphones, laptops at 25%+ below new retail -> 7-9/10! Always mention the condition in Arabic.
-4. Home, Cleaning, Detergents & Shower Gel: Multi-packs & large jugs/pods (Persil, Ariel, Finish, Fairy, Dettol, Dove, Nivea, CeraVe) at strong unit-price savings vs UAE supermarkets -> 6-8/10.
-5. Under 100 AED Home & Tech Gems: Useful household organizers, kitchen gadgets, tools, flasks, chargers under 100 AED that offer genuine utility & brand quality (NOT generic junk) -> 6-8/10.
-6. Amazon Outlet & Global Store: Overstock steals or US/UK/DE imports priced significantly below local UAE prices -> 6-9/10.
-7. Coffee Beans (1kg): Lavazza, illy, Kimbo, Segafredo 1kg beans under 80 AED -> 7-9/10.
-8. Women's, Kids' & Men's Fashion/Shoes: Branded 3-pack underwear <48 AED, branded shoes (Jack & Jones, Clarks, Nike, Adidas, Skechers, Puma) <125 AED, quality women's/kids' branded apparel/shoes at 40%+ below mall price -> 7-9/10.
-9. Bicycles & Books: Well-rated bicycles (Spartan, Trinx, Shimano-equipped) or popular bestselling books/box sets at real discounts -> 6-8/10.
+UAE Market Benchmarks across All 22 Departments:
+1. Electronics, Computers, Kindle & Software: Evaluate specs-to-price (CPU/RAM/GPU/OLED/storage/wattage). 65W-100W GaN chargers <75 AED, 1TB branded SSDs <210 AED, flagship phones/laptops/tablets/monitors/Kindles at real drops or below UAE retail -> 7-10/10!
+2. TVs, Video Games & Musical Instruments: 4K TVs, Soundbars, PS5/Nintendo/Xbox consoles, controllers, games, studio mics/audio interfaces/instruments below UAE street price -> 7-10/10.
+3. Warehouse / Resale & Amazon Renewed: "Like New", "Very Good", or "Renewed" (1-year UAE warranty) electronics, phones, laptops, coffee machines, vacuums at 25%+ below new retail -> 7-9/10! Always mention the condition in Arabic.
+4. Appliances, Home, Kitchen, Lighting & Garden: Major & small appliances, smart LED lighting, cookware, vacuums, patio/garden gear at real discounts -> 6-9/10.
+5. Grocery, Coffee, Health/Household, Beauty, Baby, Pets & Subscribe & Save: 1kg Lavazza/illy beans <80 AED, detergents/pods, shower gels, skincare (CeraVe, Eucerin, La Roche-Posay), diapers, pet food with strong unit-price savings -> 6-8/10.
+6. Amazon Bazaar & Under-100 AED Gems: Only approve high-utility, well-rated everyday items at genuinely impressive low prices (strictly skip flimsy generic junk) -> 6-8/10.
+7. Outlet & Global Store: Overstock steals or US/UK/DE imports priced significantly below local UAE prices -> 6-9/10.
+8. Women's, Kids' & Men's Fashion/Shoes: Branded 3-pack underwear <48 AED, branded shoes (Jack & Jones, Clarks, Nike, Adidas, Skechers, Puma) <125 AED, quality apparel at 40%+ below mall price -> 7-9/10.
+9. Automotive, Tools, Industrial, Sports/Bikes, Toys/Lego, Books, Office & Arts/Crafts: Reputable brands (Bosch, Makita, DeWalt, Lego, Spartan, Trinx, Brembo, Canon, Faber-Castell, Cricut) at real UAE savings -> 6-9/10.
 
 Each JSON item may include:
   id, category, section, title, price_aed (real Amazon buybox price), price_before_aed,
@@ -2962,7 +3040,7 @@ Calibration (1–10):
 
 Guidelines:
 1. Judge strictly on REAL Amazon price (price_aed / price_after_amazon_coupon_aed), NEVER bank promos.
-2. Give FAIR, enthusiastic attention to Tech, TVs, Gaming, Warehouse, Home/Cleaning, Under-100 Gems, Outlet, Global Store, Coffee, Women/Kids Fashion, Bikes & Books — do NOT favor fashion over tech/home!
+2. Give FAIR attention across ALL 22 departments and sub-branches — do NOT favor one category over others!
 3. Trust our DB snapshot signals strongly: negative price_change_vs_last_pct, positive vs_30d_median_pct / vs_365d_median_pct, or is_all_time_low=true prove a REAL drop.
 4. If cheaper_than_other_sizes_pct >= 25%, highlight the cheap size in Arabic.
 
@@ -3076,21 +3154,31 @@ def review_with_ai(cfg: Config, deals: list[Deal], client=None) -> tuple[dict[in
 
 
 # --------------------------------------------------------------------------- #
-# Telegram Formatting (Distinct Logos for Glitch vs Big-Savings Radar)
+# Telegram Formatting (All 22 Depts + Storefronts + Distinct Radar Logos)
 # --------------------------------------------------------------------------- #
 CATEGORY_ICONS = {
     "tech": "💻",
     "tv_gaming": "🎮",
+    "appliances": "🔌",
     "warehouse": "♻️",
+    "renewed": "🔄",
+    "bazaar": "🛍️",
+    "subscribe_save": "🔁",
     "home_cleaning": "🏠",
+    "beauty_baby": "🧴",
     "under_100": "🪙",
     "outlet": "🏷️",
     "global_store": "🌍",
     "coffee_grocery": "☕",
     "fashion_women_kids": "👗",
     "fashion_men": "👟",
-    "bikes_books": "🚲",
+    "auto_tools": "🔧",
+    "sports_toys": "🚲",
+    "pets_books": "📚",
+    "mi_arts": "🎸",
+    "charts": "📈",
     "coupons_deals": "🎟️",
+    "tree_subnode": "🌿",
 }
 
 
@@ -3152,7 +3240,7 @@ def format_market_line(d: Deal) -> str:
         return ""
     esc = html.escape
     store_lbl = esc(d.market_store)
-    is_used = d.kind == "warehouse" or bool(d.condition)
+    is_used = d.kind in ("warehouse", "renewed") or bool(d.condition)
     prefix = f"⚖️ مقارنة بسعر الجديد ({store_lbl})" if is_used else f"⚖️ مقارنة بالسوق ({store_lbl})"
 
     if d.market_diff_aed is not None and d.market_diff_pct is not None:
@@ -3221,9 +3309,9 @@ def format_message(d: Deal, v: Verdict | None, cfg: Config, now: float, radar_ki
     icon = CATEGORY_ICONS.get(d.category, "🎯")
     tag = v.tag if v else "deal"
     if radar_kind == "glitch":
-        header = f"🚨🚨 <b>رادار غلطة التسعير (Price Glitch)</b>\n{icon} {esc(d.source)}"
+        header = f"🚨🚨 <b>رادار غلطة التسعير (إرسال فوري)</b>\n{icon} {esc(d.source)}"
     elif radar_kind == "big_savings":
-        header = f"💥💰⚡ <b>رادار التوفير الضخم (توفير فوري كبير)</b>\n{icon} {esc(d.source)}"
+        header = f"💥💰⚡ <b>رادار التوفير الضخم (إرسال فوري)</b>\n{icon} {esc(d.source)}"
     elif tag == "resale_steal":
         header = f"{icon}💎🔥 <b>لقطة سوق</b> — {esc(d.source)}"
     elif tag == "value_gem":
@@ -3232,6 +3320,12 @@ def format_message(d: Deal, v: Verdict | None, cfg: Config, now: float, radar_ki
         header = "🎟️🔥 <b>قسم الكوبونات — لقطة قوية</b>" if (v and v.score >= 8) else "🎟️🎯 <b>قسم الكوبونات</b>"
     elif d.kind == "outlet":
         header = "🏷️🔥 <b>قسم الأوتلت (Outlet)</b>"
+    elif d.kind == "bazaar":
+        header = "🛍️💎 <b>أمازون بازار (Bazaar)</b>"
+    elif d.kind == "renewed":
+        header = "🔄🔥 <b>أمازون مجدد (Renewed)</b>"
+    elif d.kind == "subscribe_save":
+        header = "🔁🎯 <b>اشترك ووفر (Subscribe & Save)</b>"
     else:
         score = v.score if v else 7
         badge = "🔥 لقطة نارية" if score >= 8 else ("🎯 عرض مميز" if score >= cfg.hot_ai_score else "✅ تخفيض جيد")
@@ -3308,7 +3402,7 @@ def format_digest_chunks(
 ) -> list[tuple[str, list[Deal]]]:
     esc = html.escape
     chunks: list[tuple[str, list[Deal]]] = []
-    header = f"📋 <b>ملخص متنوع لأفضل عروض ولقطات أمازون ({len(items)} عرض)</b>\n"
+    header = f"📋 <b>ملخص شامل متنوع من فروع أمازون الإمارات ({len(items)} عرض)</b>\n"
     current = header
     current_deals: list[Deal] = []
 
@@ -3551,7 +3645,7 @@ def process_watchlist(
 
 
 # --------------------------------------------------------------------------- #
-# Orchestration
+# Orchestration (Full-Tree Discovery + Rolling Crawl + Zero-Delay Dispatch)
 # --------------------------------------------------------------------------- #
 def health_alert(cfg: Config, store: Store, tg: Telegram, failed: list[str], now: float) -> None:
     last = float(store.meta_get("last_health_alert") or 0)
@@ -3567,7 +3661,6 @@ def health_alert(cfg: Config, store: Store, tg: Telegram, failed: list[str], now
 def run(cfg: Config, debug: bool = False) -> int:
     store = Store(cfg.db_path)
     tg = Telegram(cfg)
-    targets = build_targets(cfg, store)
     deals: list[Deal] = []
     watchlist_items: list[WatchItem] = []
     failed: list[str] = []
@@ -3577,8 +3670,17 @@ def run(cfg: Config, debug: bool = False) -> int:
     prev_records: dict[str, sqlite3.Row | None] = {}
 
     try:
-        store.migrate_legacy(cfg.legacy_json, time.time())
-        store.prune(time.time(), price_days=cfg.hist_year_days, product_days=cfg.hist_year_days)
+        start_now = time.time()
+        store.migrate_legacy(cfg.legacy_json, start_now)
+        store.prune(start_now, price_days=cfg.hist_year_days, product_days=cfg.hist_year_days)
+
+        ai_client = genai.Client(api_key=cfg.gemini_api_key)
+        local_competitor_index = load_local_competitor_index(cfg.db_path, start_now) if cfg.market_check_enabled else []
+        market_verifier = MarketVerifier(cfg, store, local_competitor_index, ai_client)
+        zero_delay = ZeroDelayDispatcher(cfg, store, tg, market_verifier)
+
+        skip_no_price = skip_filter = skip_db_lock = potential_radar = 0
+        enrichment_blocked = False
 
         with sync_playwright() as pw:
             browser = pw.chromium.launch(
@@ -3600,20 +3702,46 @@ def run(cfg: Config, debug: bool = False) -> int:
                 page = context.new_page()
                 page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
+                detail_page = context.new_page()
+                detail_page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+                detail_page.route(
+                    "**/*",
+                    lambda route: route.abort()
+                    if route.request.resource_type in ("image", "font", "media", "stylesheet")
+                    else route.continue_(),
+                )
+
                 try:
                     page.goto(BASE_URL, timeout=30_000, wait_until="domcontentloaded")
-                    page.wait_for_timeout(random.randint(1500, 2600))
+                    page.wait_for_timeout(random.randint(1400, 2400))
                 except Exception as e:
                     log.warning("Warm-up visit failed: %s", e)
+
+                # Step 1: Ensure Dynamic Sub-Category Tree is seeded/refreshed from /gp/site-directory
+                refresh_site_directory_tree(page, store, cfg, start_now)
+
+                # Step 2: Build this run's stratified targets (Core + Special Hubs + 22-Dept Tracks + Sub-Nodes)
+                targets = build_targets(cfg, store)
 
                 seen: set[str] = set()
                 for i, target in enumerate(targets):
                     if i:
-                        time.sleep(random.uniform(1.0, 2.2))
-                    rows = fetch_target(page, target, cfg, debug)
+                        time.sleep(random.uniform(1.0, 2.1))
+                    rows, harvested_nodes = fetch_target(page, target, cfg, debug)
+                    sec_now = time.time()
+
+                    # Save newly discovered deeper sub-category Browse Nodes into the tree DB
+                    if harvested_nodes and not cfg.dry_run:
+                        store.upsert_nodes(harvested_nodes, sec_now)
+
                     if rows is None:
                         failed.append(target.name)
+                        if target.node_id and not cfg.dry_run:
+                            store.mark_node_crawled(target.node_id, sec_now, ok=False)
                         continue
+                    elif target.node_id and not cfg.dry_run:
+                        store.mark_node_crawled(target.node_id, sec_now, ok=True)
+
                     if target.kind == "deals":
                         limit = cfg.max_deals_items
                     elif target.kind == "coupons":
@@ -3622,89 +3750,142 @@ def run(cfg: Config, debug: bool = False) -> int:
                         limit = cfg.max_outlet_items
                     else:
                         limit = cfg.max_per_page * target.max_pages
-                    added = 0
+
+                    target_deals: list[Deal] = []
                     for raw in rows:
-                        if limit > 0 and added >= limit:
+                        if limit > 0 and len(target_deals) >= limit:
                             break
                         d = parse_card(raw, target)
                         if d is None or d.key in seen:
                             continue
                         seen.add(d.key)
                         deals.append(d)
-                        added += 1
-                    log.info("%s: %d usable products", target.name, added)
+                        target_deals.append(d)
+                    log.info("%s: %d usable products", target.name, len(target_deals))
+
+                    # --- Immediate Snapshot + Zero-Delay Radar Verification for THIS section/sub-node ---
+                    sec_radar_hits: list[Deal] = []
+                    for d in target_deals:
+                        prev = store.get(d.key)
+                        prev_records[d.key] = prev
+                        snap = store.snapshot_stats(d.key, d.price, sec_now, year_days=cfg.hist_year_days)
+                        snapshots[d.key] = snap
+
+                        apply_snapshot_stats(d, snap, cfg)
+                        r_kind, r_reason = detect_radar_signal(d, cfg)
+                        if r_kind:
+                            d.is_potential_glitch = True
+                            d.radar_kind = r_kind
+                            d.glitch_reason = r_reason
+                            potential_radar += 1
+                            if should_review(prev, d, sec_now, cfg) and zero_delay.can_send(d.category):
+                                sec_radar_hits.append(d)
+
+                    if sec_radar_hits:
+                        sec_radar_hits.sort(
+                            key=lambda d: (0 if d.radar_kind == "glitch" else 1, -(d.savings_aed or 0), -candidate_priority(d))
+                        )
+                        for d in sec_radar_hits:
+                            if not zero_delay.can_send(d.category):
+                                break
+                            if cfg.enrich_details and not enrichment_blocked:
+                                status = enrich_single_deal(detail_page, d, snapshots.get(d.key), cfg)
+                                if status == "blocked":
+                                    log.warning("Hit block/captcha during inline radar verification.")
+                                    enrichment_blocked = True
+                                    break
+                                time.sleep(random.uniform(0.45, 0.9))
+                            if d.in_stock is not False:
+                                zero_delay.try_dispatch(d, prev_records.get(d.key), time.time())
+
+                    for d in target_deals:
+                        store.record_price(d, sec_now)
+                        if d.key in zero_delay.handled_keys or d.in_stock is False:
+                            continue
+                        prev = prev_records.get(d.key)
+                        if d.price is None:
+                            skip_no_price += 1
+                        elif is_candidate(d, cfg):
+                            if should_review(prev, d, sec_now, cfg):
+                                candidates.append(d)
+                            else:
+                                skip_db_lock += 1
+                        elif cfg.max_value_gems > 0 and is_value_gem_candidate(d, cfg):
+                            if should_review(prev, d, sec_now, cfg):
+                                d.is_value_gem_candidate = True
+                                gem_candidates.append(d)
+                            else:
+                                skip_db_lock += 1
+                        else:
+                            skip_filter += 1
+                    store.commit()
 
                 if cfg.watchlist_url:
                     time.sleep(random.uniform(1.2, 2.5))
                     watchlist_items = fetch_watchlist(page, cfg.watchlist_url, cfg, debug)
 
-                now = time.time()
-
-                skip_no_price = skip_filter = skip_db_lock = potential_radar = 0
-                for d in deals:
-                    prev = store.get(d.key)
-                    prev_records[d.key] = prev
-                    snap = store.snapshot_stats(d.key, d.price, now, year_days=cfg.hist_year_days)
-                    snapshots[d.key] = snap
-
-                    apply_snapshot_stats(d, snap, cfg)
-                    r_kind, r_reason = detect_radar_signal(d, cfg)
-                    if r_kind:
-                        d.is_potential_glitch = True
-                        d.radar_kind = r_kind
-                        d.glitch_reason = r_reason
-                        potential_radar += 1
-
-                    store.record_price(d, now)
-                    if d.price is None:
-                        skip_no_price += 1
-                    elif is_candidate(d, cfg):
-                        if should_review(prev, d, now, cfg):
-                            candidates.append(d)
-                        else:
-                            skip_db_lock += 1
-                    elif cfg.max_value_gems > 0 and is_value_gem_candidate(d, cfg):
-                        if should_review(prev, d, now, cfg):
-                            d.is_value_gem_candidate = True
-                            gem_candidates.append(d)
-                        else:
-                            skip_db_lock += 1
-                    else:
-                        skip_filter += 1
-                store.commit()
-
                 gem_candidates.sort(key=value_gem_priority, reverse=True)
                 selected_gems = pick_diverse(gem_candidates, cfg.max_value_gems, cat_fn=lambda d: d.category)
 
-                radar_pre = [d for d in candidates if d.is_potential_glitch]
-                normal_pre = [d for d in candidates if not d.is_potential_glitch]
+                radar_left = [d for d in candidates if d.is_potential_glitch and d.key not in zero_delay.handled_keys]
+                normal_pre = [d for d in candidates if not d.is_potential_glitch and d.key not in zero_delay.handled_keys]
                 normal_pre.sort(key=candidate_priority, reverse=True)
-                normal_cap = max(30, cfg.max_ai_items - len(selected_gems) - len(radar_pre))
+                normal_cap = max(30, cfg.max_ai_items - len(selected_gems) - len(radar_left))
                 selected_normal = pick_diverse(normal_pre, normal_cap, cat_fn=lambda d: d.category)
 
-                candidates = radar_pre + selected_normal + selected_gems
+                candidates = radar_left + selected_normal + selected_gems
                 candidates.sort(key=candidate_priority, reverse=True)
 
                 cat_summary: dict[str, int] = {}
                 for d in candidates:
                     cat_summary[d.category] = cat_summary.get(d.category, 0) + 1
                 log.info(
-                    "Snapshot & Fair-Share -> total: %d | cands: %d (gems: %d, radar: %d) | no_price: %d | skipped: %d | db_locked: %d",
-                    len(deals), len(candidates), len(selected_gems), potential_radar, skip_no_price, skip_filter, skip_db_lock,
+                    "Full-Tree Snapshot -> total: %d | cands: %d (gems: %d, radar_hits: %d, sent_zero_delay: %d) | tree_nodes: %d | skipped: %d | db_locked: %d",
+                    len(deals), len(candidates), len(selected_gems), potential_radar, zero_delay.total_sent, store.count_nodes(), skip_filter, skip_db_lock,
                 )
-                log.info("Category breakdown entering review: %s", cat_summary)
+                log.info("Category breakdown entering enrichment/review: %s", cat_summary)
 
-                if cfg.enrich_details and candidates:
-                    enrich_candidates(context, candidates, snapshots, cfg)
-                    candidates = [d for d in candidates if d.in_stock is not False]
-                    if cfg.amazon_only:
-                        candidates = [
-                            d for d in candidates
-                            if d.kind == "warehouse" or d.sold_by_amazon is True
-                        ]
-                    for d in candidates:
-                        store.record_price(d, now)
+                if cfg.enrich_details and candidates and not enrichment_blocked:
+                    to_enrich_pool = [d for d in candidates if not d.enriched]
+                    to_enrich = pick_diverse(to_enrich_pool, cfg.max_enrich_items, cat_fn=lambda d: d.category)
+                    cat_counts: dict[str, int] = {}
+                    for d in to_enrich:
+                        cat_counts[d.category] = cat_counts.get(d.category, 0) + 1
+                    log.info("Enriching %d diverse candidates across categories: %s", len(to_enrich), cat_counts)
+
+                    enriched_ok = 0
+                    variant_steals = 0
+                    for d in to_enrich:
+                        status = enrich_single_deal(detail_page, d, snapshots.get(d.key), cfg)
+                        if status == "blocked":
+                            log.warning("Hit block/captcha during product enrichment; stopping enrichment gracefully.")
+                            enrichment_blocked = True
+                            break
+                        if status == "ok":
+                            enriched_ok += 1
+                            if d.cheapest_variant:
+                                variant_steals += 1
+                            enr_now = time.time()
+                            store.record_price(d, enr_now)
+                            if d.in_stock is not False:
+                                zero_delay.try_dispatch(d, prev_records.get(d.key), enr_now)
+                        time.sleep(random.uniform(0.55, 1.1))
                     store.commit()
+                    log.info(
+                        "Enriched %d/%d candidates (%d hidden size/variant drops found).",
+                        enriched_ok, len(to_enrich), variant_steals,
+                    )
+
+                candidates = [
+                    d for d in candidates
+                    if d.in_stock is not False and d.key not in zero_delay.handled_keys
+                ]
+                if cfg.amazon_only:
+                    candidates = [
+                        d for d in candidates
+                        if d.kind == "warehouse" or d.sold_by_amazon is True
+                    ]
+                detail_page.close()
             finally:
                 browser.close()
 
@@ -3724,109 +3905,40 @@ def run(cfg: Config, debug: bool = False) -> int:
         if failed:
             log.warning("Some pages failed: %s", failed)
 
-        if not candidates:
-            log.info("Done: 0 radar alerts, 0 deal alerts, %d watchlist alerts sent", watch_sent)
-            return 0
-
-        ai_client = genai.Client(api_key=cfg.gemini_api_key)
-        local_competitor_index = load_local_competitor_index(cfg.db_path, now) if cfg.market_check_enabled else []
-
-        # ------------------------------------------------------------------ #
-        # Phase 1: Urgent Dual Radar (Glitch 🚨🚨 + Big Savings 💥💰⚡)
-        # Dispatched IMMEDIATELY before Gemini reviews regular deals!
-        # ------------------------------------------------------------------ #
-        confirmed_radar: list[Deal] = []
         regular_candidates: list[Deal] = []
         for d in candidates:
+            if d.key in zero_delay.handled_keys:
+                continue
             prev = prev_records.get(d.key)
             if not should_review(prev, d, now, cfg):
                 continue
-            r_kind, verified_reason = confirm_radar_signal(d, cfg)
-            if r_kind:
-                d.is_potential_glitch = True
-                d.radar_kind = r_kind
-                d.glitch_reason = verified_reason
-                confirmed_radar.append(d)
-            else:
-                d.is_potential_glitch = False
-                d.radar_kind = ""
-                if is_candidate(d, cfg) or d.is_value_gem_candidate or (d.variant_drop_pct or 0) >= 25:
-                    regular_candidates.append(d)
-
-        confirmed_radar.sort(
-            key=lambda d: (
-                0 if d.radar_kind == "glitch" else 1,
-                -(d.savings_aed or 0),
-                -candidate_priority(d),
-            )
-        )
-        confirmed_radar = pick_diverse(
-            confirmed_radar, cfg.max_glitch_alerts, cat_fn=lambda d: d.category, max_per_cat=2
-        )
-
-        radar_keys = {d.key for d in confirmed_radar}
-        used_market_calls = 0
-        if cfg.market_check_enabled and confirmed_radar:
-            used_market_calls = verify_market_prices(
-                cfg,
-                store,
-                confirmed_radar,
-                now,
-                local_competitor_index,
-                radar_keys,
-                max_live_calls=cfg.max_market_checks,
-                client=ai_client,
-            )
-
-        sent_glitches = 0
-        sent_big_savings = 0
-        suppressed_keys: set[str] = set()
-        for d in confirmed_radar:
-            if cfg.drop_if_overpriced and d.market_overpriced:
-                log.info(
-                    "Fake-Deal Shield suppressed %s %s (Amazon AED %.2f > %s AED %.2f)",
-                    d.radar_kind, d.key, d.effective_price or d.price or 0, d.market_store, d.market_price or 0,
-                )
-                suppressed_keys.add(d.key)
-                if not cfg.dry_run:
-                    store.mark_reviewed(d.key, d.effective_price or d.price, now)
+            if zero_delay.try_dispatch(d, prev, now):
                 continue
-            if tg.send_deal(d, None, now, radar_kind=d.radar_kind):
-                if d.radar_kind == "glitch":
-                    sent_glitches += 1
-                else:
-                    sent_big_savings += 1
-                if not cfg.dry_run:
-                    alerted_price = d.effective_price if d.effective_price is not None else d.price
-                    store.mark_alerted(d.key, alerted_price, now)
-                    store.commit()
-            time.sleep(1.0)
+            if is_candidate(d, cfg) or d.is_value_gem_candidate or (d.variant_drop_pct or 0) >= 25:
+                regular_candidates.append(d)
 
-        if sent_glitches or sent_big_savings:
+        if not regular_candidates:
+            market_verifier.log_summary()
             log.info(
-                "Urgent Radar dispatched immediately -> glitches: %d | big_savings: %d",
-                sent_glitches, sent_big_savings,
+                "Done: %d glitch alerts, %d big-savings alerts, 0 regular alerts, %d watchlist alerts (%d suppressed)",
+                zero_delay.sent_glitches, zero_delay.sent_big_savings, watch_sent, len(zero_delay.suppressed_keys),
             )
+            return 0
 
         # ------------------------------------------------------------------ #
-        # Phase 2: Gemini Multi-Category Trader Review
+        # Phase 2: Gemini Full-Catalog Trader Review
         # ------------------------------------------------------------------ #
-        regular_candidates = [d for d in regular_candidates if d.key not in radar_keys]
-        log.info("Scraped %d products, %d diverse candidates for AI Trader review", len(deals), len(regular_candidates))
-
-        approved: list[tuple[Deal, Verdict]] = []
-        reviewed_ids: set[int] = set()
-        if regular_candidates:
-            approved_by_id, reviewed_ids = review_with_ai(cfg, regular_candidates, client=ai_client)
-            approved = sorted(
-                ((d, approved_by_id[d.id]) for d in regular_candidates if d.id in approved_by_id),
-                key=lambda dv: (
-                    -(2 if dv[1].tag == "resale_steal" else (1 if dv[1].tag == "value_gem" else 0)),
-                    -dv[1].score,
-                    -candidate_priority(dv[0]),
-                ),
-            )
-            log.info("Approved %d of %d candidates", len(approved), len(reviewed_ids))
+        log.info("Reviewing %d diverse regular candidates with AI Trader...", len(regular_candidates))
+        approved_by_id, reviewed_ids = review_with_ai(cfg, regular_candidates, client=ai_client)
+        approved = sorted(
+            ((d, approved_by_id[d.id]) for d in regular_candidates if d.id in approved_by_id),
+            key=lambda dv: (
+                -(2 if dv[1].tag == "resale_steal" else (1 if dv[1].tag == "value_gem" else 0)),
+                -dv[1].score,
+                -candidate_priority(dv[0]),
+            ),
+        )
+        log.info("Approved %d of %d candidates", len(approved), len(reviewed_ids))
 
         hot_pool = [(d, v) for d, v in approved if v.score >= cfg.hot_ai_score]
         good_pool = [(d, v) for d, v in approved if cfg.min_ai_score <= v.score < cfg.hot_ai_score]
@@ -3845,24 +3957,13 @@ def run(cfg: Config, debug: bool = False) -> int:
         # ------------------------------------------------------------------ #
         # Phase 3: Hybrid UAE Market Check on Hot Shortlist + Send Deals
         # ------------------------------------------------------------------ #
-        rem_market_budget = max(0, cfg.max_market_checks - used_market_calls)
-        if cfg.market_check_enabled and hot_shortlist:
-            verify_market_prices(
-                cfg,
-                store,
-                [d for d, _ in hot_shortlist],
-                now,
-                local_competitor_index,
-                set(),
-                max_live_calls=rem_market_budget,
-                client=ai_client,
-            )
-
+        suppressed_keys = set(zero_delay.suppressed_keys)
         sent_hot = 0
         sent_hot_keys: set[str] = set()
         for d, v in hot_shortlist:
             if sent_hot >= cfg.max_alerts_per_run:
                 break
+            market_verifier.check_deal(d, now, is_urgent=False)
             if cfg.drop_if_overpriced and d.market_overpriced:
                 log.info(
                     "Fake-Deal Shield suppressed hot deal %s (Amazon AED %.2f > %s AED %.2f)",
@@ -3916,9 +4017,10 @@ def run(cfg: Config, debug: bool = False) -> int:
                     store.mark_reviewed(d.key, rev_price, now)
             store.commit()
 
+        market_verifier.log_summary()
         log.info(
-            "Done: %d glitch alerts, %d big-savings alerts, %d hot alerts, %d digest deals, %d watchlist alerts (%d suppressed)",
-            sent_glitches, sent_big_savings, sent_hot, sent_digest, watch_sent, len(suppressed_keys),
+            "Done: %d glitch alerts, %d big-savings alerts, %d hot alerts, %d digest deals, %d watchlist alerts (%d suppressed | %d tree nodes)",
+            zero_delay.sent_glitches, zero_delay.sent_big_savings, sent_hot, sent_digest, watch_sent, len(suppressed_keys), store.count_nodes(),
         )
         return 0
     finally:
@@ -3927,7 +4029,7 @@ def run(cfg: Config, debug: bool = False) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Amazon.ae smart deal hunter")
+    ap = argparse.ArgumentParser(description="Amazon.ae full-tree smart deal hunter")
     ap.add_argument("--dry-run", action="store_true", help="print alerts instead of sending them")
     ap.add_argument("--debug", action="store_true", help="save screenshot + HTML when a page fails")
     args = ap.parse_args(argv)
