@@ -1,26 +1,10 @@
 #!/usr/bin/env python3
 """
-Amazon.ae Full-Site 70%+ Mega-Discount & Glitch Sniper (Zero-Noise Mode)
-========================================================================
+Amazon.ae Full-Site 70%+ Mega-Discount & Glitch Sniper (Zero-Noise + Transparent Audit)
+=======================================================================================
 Scans ALL 22 official Amazon.ae departments + Deals + Outlet + Warehouse in ONE single run
-using Amazon's server-side `pct-off=70-99` filter, then ruthlessly eliminates fake "Was" prices
-and cheap unbranded junk.
-
-Anti-Noise & Anti-Fake Pipeline:
-1. Full-Site Sweep (~3-5 min): Queries all 22 departments with `pct-off=70-99` + low-price floors
-   so Amazon's own search engine surfaces 70-99% off listings across the entire catalog.
-2. Zero-Delay Real Plunge Radar: Any product dropping >=55% vs. our own `deals.db` history
-   is verified on /dp/ASIN and dispatched IMMEDIATELY.
-3. Strict Pre-Filter: Blocks cheap junk (cases, screen protectors, straps, <20 AED filler) and
-   low-rated items (<3.8 stars) before wasting any enrichment or AI budget.
-4. Ground-Truth /dp/ASIN Verification: Confirms exact Buybox price, real strikethrough Was price,
-   in-stock status, Seller, Rating, verified standard Coupon (blocking installments/bank noise),
-   and Size/Variant Arbitrage.
-5. Ruthless Skeptic AI Audit: Gemini MUST estimate the real UAE retail price first and explicitly
-   flag `is_fake_was_price`. Only genuine `score >= 8/10` steals pass.
-6. Mandatory UAE Market Verification (Noon / Carrefour / Sharaf DG / Jumbo / LuLu):
-   Suppresses any "70-80% off" deal whose price isn't genuinely at least 25% below real UAE market price.
-7. Zero Digest, Zero Spam: Sends ONLY individual photo alerts for verified killer steals.
+using Amazon's server-side `pct-off=70-99` filter, eliminates fake "Was" prices and junk,
+and logs every AI verdict and Telegram send result transparently.
 
 Usage:
     python amazon_mega_70.py
@@ -66,23 +50,25 @@ class Config:
     telegram_chat_id: str
     gemini_model: str = "gemini-3.5-flash-lite"
     market_check_model: str = ""
-    pct_off_range: str = "70-99"         # Amazon server-side discount filter
-    min_discount_pct: float = 68.0       # Minimum verified discount % (68% catches 70% rounding)
-    min_db_plunge_pct: float = 55.0      # Real DB price plunge % (triggers instant Zero-Delay dispatch)
-    min_price_aed: float = 20.0          # Ignore trivial sub-20 AED junk
-    min_ai_score: int = 8                # Ruthless quality bar: ONLY 8, 9, 10/10 real steals
-    min_market_beat_pct: float = 20.0    # When UAE market price is found, Amazon must be >=20% cheaper
-    max_enrich_items: int = 70           # Verify up to 70 top candidates on /dp/ASIN per full scan
-    max_market_checks: int = 20          # Live UAE market checks per run (24h cached in SQLite)
+    live_market_check: bool = False        # Off by default to avoid 429 quota errors on free Search Grounding
+    pct_off_range: str = "70-99"           # Amazon server-side discount filter
+    min_discount_pct: float = 68.0         # Minimum verified discount % (68% catches 70% rounding)
+    min_db_plunge_pct: float = 55.0        # Real DB price plunge % (triggers instant Zero-Delay dispatch)
+    min_price_aed: float = 20.0            # Ignore trivial sub-20 AED junk
+    min_ai_score: int = 7                  # Selective quality bar: 7-10/10 real steals (no digest/spam)
+    hard_max_market_ratio: float = 0.65    # Must be <=65% of AI's estimated real UAE price (unless DB plunge)
+    min_market_beat_pct: float = 20.0      # When live/local market price is found, Amazon must be >=20% cheaper
+    max_enrich_items: int = 70             # Verify up to 70 top candidates on /dp/ASIN per full scan
+    max_market_checks: int = 12
     market_cache_hours: int = 24
-    max_alerts_per_run: int = 10         # Quality over quantity
+    max_alerts_per_run: int = 10
     redrop_pct: float = 5.0
     review_ttl_hours: int = 24
     amazon_only: bool = False
     max_per_page: int = 60
     page_retries: int = 2
     headless: bool = True
-    db_path: str = "deals.db"            # Shares price snapshots & alert locks with main deals.db
+    db_path: str = "deals.db"
     affiliate_tag: str = ""
     user_agent: str = ""
     dry_run: bool = False
@@ -117,14 +103,16 @@ class Config:
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "") if dry else req("TELEGRAM_CHAT_ID"),
             gemini_model=os.environ.get("MEGA_GEMINI_MODEL") or os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite",
             market_check_model=os.environ.get("MARKET_CHECK_MODEL", "").strip(),
+            live_market_check=flag("MEGA_LIVE_MARKET_CHECK", False),
             pct_off_range=os.environ.get("MEGA_PCT_OFF", "").strip() or "70-99",
             min_discount_pct=num("MEGA_MIN_DISCOUNT", 68.0),
             min_db_plunge_pct=num("MEGA_MIN_DB_PLUNGE", 55.0),
             min_price_aed=num("MEGA_MIN_PRICE_AED", 20.0),
-            min_ai_score=num("MEGA_MIN_AI_SCORE", 8, int),
+            min_ai_score=num("MEGA_MIN_AI_SCORE", 7, int),
+            hard_max_market_ratio=num("MEGA_HARD_MARKET_RATIO", 0.65),
             min_market_beat_pct=num("MEGA_MIN_MARKET_BEAT_PCT", 20.0),
             max_enrich_items=num("MEGA_MAX_ENRICH", 70, int),
-            max_market_checks=num("MEGA_MAX_MARKET_CHECKS", 20, int),
+            max_market_checks=num("MEGA_MAX_MARKET_CHECKS", 12, int),
             market_cache_hours=num("MARKET_CACHE_HOURS", 24, int),
             max_alerts_per_run=num("MEGA_MAX_ALERTS", 10, int),
             redrop_pct=num("REDROP_PCT", 5.0),
@@ -150,14 +138,11 @@ class Target:
 
 
 def build_full_site_70_targets(cfg: Config) -> list[Target]:
-    """ALL 22 Official Amazon.ae Departments with server-side `pct-off=70-99` + Deals/Outlet/Warehouse in ONE run."""
     p = cfg.pct_off_range
     return [
-        # --- Deal & Clearance Hubs ---
         Target("عروض اليوم (خصم 70%+)", f"{BASE_URL}/deals?percentOff=70-", "deals", "deals", max_pages=1),
         Target("أمازون أوتلت (تصفية المخزون)", f"{BASE_URL}/outlet", "outlet", "outlet", max_pages=1),
         Target("أمازون ويرهاوس (مستعمل خصم 50%+)", f"{BASE_URL}/s?i=warehouse-deals&low-price=80&pct-off=50-99", "warehouse", "warehouse", max_pages=2),
-        # --- ALL 22 Official Amazon.ae Search Indexes (with pct-off=70-99 & anti-junk price floor) ---
         Target("1. الإلكترونيات (خصم 70%+)", f"{BASE_URL}/s?i=electronics&pct-off={p}&low-price=35", "pct_off_dept", "tech", max_pages=2),
         Target("2. الكمبيوتر واللابتوب (خصم 70%+)", f"{BASE_URL}/s?i=computers&pct-off={p}&low-price=35", "pct_off_dept", "tech", max_pages=2),
         Target("3. الأجهزة المنزلية الكبيرة (خصم 70%+)", f"{BASE_URL}/s?i=appliances&pct-off={p}&low-price=80", "pct_off_dept", "appliances", max_pages=2),
@@ -242,9 +227,9 @@ class Deal:
 
 class SkepticVerdict(BaseModel):
     id: int
-    real_market_est_aed: float   # Forces Gemini to anchor on real UAE street price BEFORE scoring
-    is_fake_was_price: bool      # True if Amazon's "Was" price is inflated / fake junk
-    score: int                   # 1-10 (ONLY 8+ reaches Telegram)
+    real_market_est_aed: float
+    is_fake_was_price: bool
+    score: int
     reason: str
 
 
@@ -272,7 +257,6 @@ _BADGE_RE = re.compile(
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\ufeff\xa0]")
 
-# Aggressive junk blocker (items that chronically fake 75-85% off on Amazon)
 _JUNK_ITEM_RE = re.compile(
     r"\b(?:screen\s*protector|tempered\s*glass|phone\s*case|back\s*cover|bumper\s*case|silicone\s*case|"
     r"leather\s*case\s*for|protective\s*case\s*for|flip\s*case|wallet\s*case|lens\s*protector|"
@@ -350,7 +334,6 @@ _BANK_CODE_RE = re.compile(
     r"(?:(?:use\s*)?code|promo\s*code|استخدم\s*الكود|كود)\s*:?\s*([A-Z0-9]{3,16})",
     re.I,
 )
-
 _COUPON_PAY_RE = re.compile(
     r"(?:you\s+pay|price\s+after\s+(?:voucher|coupon)|أنت\s+تدفع|السعر\s+بعد\s+(?:القسيمة|الكوبون))"
     r"[^0-9]{0,14}(?:AED|Dhs?\.?|د\.إ\.?|درهم)?\s*(\d[\d,]*(?:\.\d+)?)",
@@ -399,9 +382,7 @@ def format_time_ago(ts: float | None, now: float) -> str:
 
 def is_noise_title(s: str | None) -> bool:
     t = clean_text(s)
-    if len(t) < 6:
-        return True
-    if _NOISE_TITLE_RE.match(t):
+    if len(t) < 6 or _NOISE_TITLE_RE.match(t):
         return True
     return t.lower() in ("amazon", "amazon.ae", "deal", "deals", "sponsored", "product image")
 
@@ -527,8 +508,10 @@ def parse_bank_promo(bank_text: str, base_price: float | None) -> tuple[str, flo
     if is_installment_or_cashback(norm):
         return label, None, None, None
 
-    cap = parse_price(_BANK_CAP_RE.search(norm).group(1)) if _BANK_CAP_RE.search(norm) else None
-    min_sp = parse_price(_BANK_MIN_SPEND_RE.search(norm).group(1)) if _BANK_MIN_SPEND_RE.search(norm) else None
+    cap_m = _BANK_CAP_RE.search(norm)
+    min_m = _BANK_MIN_SPEND_RE.search(norm)
+    cap = parse_price(cap_m.group(1)) if cap_m else None
+    min_sp = parse_price(min_m.group(1)) if min_m else None
     stripped = _BANK_MIN_SPEND_RE.sub(" ", _BANK_CAP_RE.sub(" ", norm))
 
     savings = None
@@ -623,7 +606,6 @@ def apply_snapshot_stats(d: Deal, snap: dict, cfg: Config) -> None:
         if snap["min_yr"] and snap["samples_yr"] >= 2 and d.price < snap["min_yr"] * 0.995:
             d.is_all_time_low = True
 
-        # Detect REAL verified DB plunge (>=55% below our own previously recorded price/median)
         if (d.instant_drop_pct or 0) >= cfg.min_db_plunge_pct and (d.last_price or 0) >= 60:
             d.is_db_plunge = True
             d.plunge_reason = f"انهيار حقيقي {d.instant_drop_pct:g}% عن آخر رصد (كان AED {d.last_price:,.2f})"
@@ -832,26 +814,21 @@ def passes_strict_70_filter(d: Deal, cfg: Config, post_enrich: bool = False) -> 
     if d.rating is not None and d.rating < 3.8 and (d.reviews_count or 0) >= 8:
         return False
 
-    # Path A: Real verified DB plunge (>=55% below our own recorded price/median)
     if d.is_db_plunge:
         return True
-
-    # Path B: Real Warehouse/Outlet/Size-Steal >= 60% on reputable brand
     if (d.variant_drop_pct or 0) >= 60.0 and has_reputable_brand(d.title):
         return True
     if d.kind == "warehouse" and (d.savings_pct or d.discount_pct or 0) >= 55.0 and (has_reputable_brand(d.title) or d.price >= 120):
         return True
 
-    # Path C: Explicit 70%+ discount (68%+ rounding tolerance)
     eff_pct = d.savings_pct or d.discount_pct or 0.0
     if eff_pct < cfg.min_discount_pct:
         return False
 
-    # Reject zero-proof no-name items after enrichment (prevents fake 80% Chinese listings)
     if post_enrich:
         branded = has_reputable_brand(d.title)
         amz_sold = d.sold_by_amazon is True
-        solid_proof = (d.rating or 0) >= 4.0 and (d.reviews_count or 0) >= 20
+        solid_proof = (d.rating or 0) >= 4.0 and (d.reviews_count or 0) >= 15
         if not (branded or amz_sold or solid_proof):
             return False
 
@@ -862,11 +839,9 @@ def should_review_70(prev, d: Deal, now: float, cfg: Config) -> bool:
     if prev is None:
         return True
     curr_p = d.effective_price if d.effective_price is not None else d.price
-    # Never re-alert unless price dropped >= 5% below last alerted price
     if prev["last_alert_ts"] is not None:
         ap = prev["last_alert_price"]
         return bool(curr_p and ap and curr_p <= ap * (1 - cfg.redrop_pct / 100))
-    # Never-alerted item: re-check if price dropped >= 5% OR >24h passed
     if prev["last_review_ts"] is not None:
         rp = prev["last_review_price"]
         if curr_p and rp and curr_p <= rp * (1 - cfg.redrop_pct / 100):
@@ -896,7 +871,7 @@ def mega_priority(d: Deal) -> float:
 
 
 # --------------------------------------------------------------------------- #
-# Hybrid UAE Market Verifier (Kills Fake 80% Off Inflated "Was" Prices)
+# Hybrid UAE Market Verifier (Local DBs + Optional Live Search Grounding)
 # --------------------------------------------------------------------------- #
 _STOPWORDS = frozenset({"the", "and", "for", "with", "from", "new", "original", "uae", "black", "white", "men", "women"})
 
@@ -955,6 +930,8 @@ def load_local_competitors(exclude_db: str, now: float) -> list[dict]:
         finally:
             if conn:
                 conn.close()
+    if entries:
+        log.info(f"Loaded {len(entries)} local competitor entries from sibling repo DBs.")
     return entries
 
 
@@ -967,7 +944,7 @@ class MarketVerifier:
         self.model = cfg.market_check_model or cfg.gemini_model
         self.live_calls = 0
         self.rejected_fake = 0
-        self.disabled = False
+        self.disabled = not cfg.live_market_check
 
     def _apply(self, d: Deal, store_name: str, m_price: float, note: str) -> None:
         amz_p = d.effective_price if d.effective_price is not None else d.price
@@ -982,7 +959,6 @@ class MarketVerifier:
         d.market_diff_aed = diff_aed
         d.market_diff_pct = diff_pct
         d.market_note = clean_text(note)[:90]
-        # Reject if Amazon's "70-80% off" deal isn't genuinely at least min_market_beat_pct cheaper than real market!
         if diff_pct < self.cfg.min_market_beat_pct:
             d.market_rejected = True
             self.rejected_fake += 1
@@ -1011,10 +987,10 @@ class MarketVerifier:
             hints = [{"store": x[1]["store"], "title": x[1]["title"], "price_aed": x[1]["price"]} for x in scored[:3]]
 
         hint_txt = ("\nLocal UAE DB hints:\n" + json.dumps(hints, ensure_ascii=False)) if hints else ""
-        prompt = f"""Find the REAL current UAE retail price in AED for this EXACT product on Noon UAE (noon.com/uae-en), Carrefour UAE, Sharaf DG, Jumbo, or brand UAE website.
+        prompt = f"""Find the REAL current UAE retail price in AED for this EXACT product on Noon UAE, Carrefour UAE, Sharaf DG, Jumbo, or brand UAE website.
 
 Product: {d.title}
-Amazon.ae Claimed Price: AED {amz_p:,.2f} (Amazon claims Was AED {d.price_before or d.old_price or 0:,.2f}){hint_txt}
+Amazon.ae Price: AED {amz_p:,.2f} (Was AED {d.price_before or d.old_price or 0:,.2f}){hint_txt}
 
 STRICT RULES:
 1. Match EXACT brand, model, storage/size, and pack count.
@@ -1046,8 +1022,10 @@ Respond ONLY with JSON:
                 self.store.market_cache_set(d.key, now, "", None, "none", "")
             time.sleep(0.45)
         except Exception as e:
-            log.warning("Market verification skipped for %s: %s", d.key, e)
+            err_short = str(e).splitlines()[0][:140]
+            log.warning(f"Live market check skipped for {d.key}: {err_short}")
             if any(k in str(e).lower() for k in ("not supported", "quota", "429", "403", "invalid_argument")):
+                log.warning("Disabling live Search Grounding for the rest of this run (quota/plan limit).")
                 self.disabled = True
 
 
@@ -1219,7 +1197,7 @@ def fetch_target(page, target: Target, cfg: Config) -> list[dict] | None:
         ok = False
         for attempt in range(1, cfg.page_retries + 1):
             try:
-                log.info("Scanning %s (p%d/%d)", target.name, pnum, target.max_pages)
+                log.info(f"Scanning {target.name} (p{pnum}/{target.max_pages})")
                 resp = page.goto(url, timeout=35_000, wait_until="domcontentloaded")
                 if resp and resp.status >= 400:
                     raise ScrapeError(f"HTTP {resp.status}")
@@ -1256,7 +1234,7 @@ def fetch_target(page, target: Target, cfg: Config) -> list[dict] | None:
                 ok = True
                 break
             except Exception as e:
-                log.warning("%s p%d failed: %s", target.name, pnum, e)
+                log.warning(f"{target.name} p{pnum} failed: {e}")
                 if attempt < cfg.page_retries:
                     time.sleep(random.uniform(2, 4))
         if not ok:
@@ -1324,7 +1302,6 @@ def enrich_deal(page, d: Deal, snap: dict | None, cfg: Config) -> str:
             d.old_price = None
             d.discount_pct = None
 
-        # Variant / size arbitrage check
         parsed_v = []
         for rv_item in info.get("variants") or []:
             vp = parse_price(rv_item.get("price"))
@@ -1357,31 +1334,32 @@ def enrich_deal(page, d: Deal, snap: dict | None, cfg: Config) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Ruthless Skeptic AI Auditor (Eliminates Fake 80% Off Inflated "Was" Prices)
+# Balanced Skeptic AI Auditor (Eliminates Fakes, Logs Every Verdict!)
 # --------------------------------------------------------------------------- #
 def skeptic_ai_audit(client, cfg: Config, deals: list[Deal]) -> dict[int, SkepticVerdict]:
-    system_prompt = f"""You are a RUTHLESSLY SKEPTICAL professional deal hunter & UAE market reseller auditing Amazon.ae "70-99% off" listings.
-Your #1 job is to PROTECT the user from fake inflated "Was" prices and boring no-name Chinese junk. The user is frustrated by mediocre alerts and ONLY wants jaw-dropping, REAL steals they will actually pull out their card to buy!
+    system_prompt = f"""You are a sharp, fair, skeptical UAE market reseller auditing Amazon.ae "70-99% off" listings.
+Return ONE verdict object for EVERY input item (never omit any id!).
 
-For EVERY item:
-1. First estimate `real_market_est_aed`: what this item ACTUALLY sells for normally in Dubai/Sharjah/Noon/Amazon.ae (IGNORE Amazon's claimed `price_before_aed`!).
-2. Set `is_fake_was_price = true` if Amazon's `price_before_aed` is artificially inflated, OR if the brand is a random unknown generic brand selling ordinary stuff at a fake 80% discount.
-3. Score 1-10 strictly on how unbelievable the REAL price is compared to `real_market_est_aed`:
-   - 9-10: Insane real steal / pricing error / recognizable brand at 65-85% below its REAL UAE street price. Instant buy!
-   - 8: Genuine, verifiable massive discount on a desirable, quality product (real brand, high utility, or verified DB plunge) that truly beats the UAE market by a wide margin.
-   - 1-7: Fake inflated Was price, unknown generic/drop-shipped junk, weird unwearable/unusable niche spare part, or ordinary street price disguised as 75% off. (OMIT anything below {cfg.min_ai_score}!).
+For EACH item:
+1. First estimate `real_market_est_aed`: the normal everyday UAE street/Noon/Amazon.ae price (IGNORE `claimed_was_aed` if it looks inflated).
+2. Set `is_fake_was_price = true` ONLY when `claimed_was_aed` is clearly artificially inflated OR the product is cheap no-name/drop-shipped filler disguised with a fake discount.
+3. Score 1-10 based on how genuinely attractive `price_aed` (or `price_after_coupon_aed`) is compared to `real_market_est_aed`:
+   - 9-10: Rare steal / pricing error / recognizable brand at ~60-85% below its real UAE price.
+   - 8: Strong genuine mega-discount on a useful, reputable brand or verified DB plunge.
+   - 7: Solid, genuinely cheap deal well below real UAE retail (~35-55% below real market) that a smart buyer would seriously consider.
+   - 1-6: Fake inflated Was price, unknown low-quality junk, weird niche spare part, or ordinary retail price disguised as 70%+ off.
 
 Rules:
 - Judge strictly on REAL Amazon price (`price_aed` / `price_after_coupon_aed`), NEVER bank promos.
-- Be BRUTALLY selective: returning an empty list `[]` is MUCH better than approving a fake or boring deal!
-- Write `reason` in sharp, convincing Arabic (max 110 chars) stating the REAL market value vs current price."""
+- Write `reason` in crisp Arabic (max 110 chars) comparing real UAE value vs current price."""
 
     for i, d in enumerate(deals):
         d.id = i
     approved: dict[int, SkepticVerdict] = {}
+    all_verdicts: list[tuple[Deal, SkepticVerdict, str]] = []
 
-    for start in range(0, len(deals), 30):
-        batch = deals[start : start + 30]
+    for start in range(0, len(deals), 25):
+        batch = deals[start : start + 25]
         payload = json.dumps(
             [
                 {
@@ -1415,7 +1393,7 @@ Rules:
             system_instruction=system_prompt,
             response_mime_type="application/json",
             response_schema=list[SkepticVerdict],
-            temperature=0.15,
+            temperature=0.2,
         )
         for attempt in range(1, 3):
             try:
@@ -1426,25 +1404,42 @@ Rules:
                 valid_ids = {d.id for d in batch}
                 by_id = {d.id: d for d in batch}
                 for v in parsed:
-                    if v.id not in valid_ids or v.is_fake_was_price or v.score < cfg.min_ai_score:
+                    if v.id not in valid_ids:
                         continue
                     d = by_id[v.id]
                     fp = d.effective_price if d.effective_price is not None else (d.price or 0)
-                    # Hard math check: must actually be >=40% below Gemini's own estimated REAL UAE street price!
-                    if v.real_market_est_aed > 0 and fp > v.real_market_est_aed * 0.60 and not d.is_db_plunge:
-                        log.info("Hard-rejected %s: AED %.2f not deep enough vs est real price AED %.2f", d.key, fp, v.real_market_est_aed)
-                        continue
-                    approved[v.id] = v
+                    if v.is_fake_was_price:
+                        status = "FAKE_WAS"
+                    elif v.score < cfg.min_ai_score:
+                        status = "LOW_SCORE"
+                    elif v.real_market_est_aed > 0 and fp > v.real_market_est_aed * cfg.hard_max_market_ratio and not d.is_db_plunge:
+                        status = "RATIO_REJECT"
+                    else:
+                        status = "APPROVED"
+                        approved[v.id] = v
+                    all_verdicts.append((d, v, status))
                 break
             except Exception as e:
-                log.warning("Skeptic AI batch failed (attempt %d): %s", attempt, e)
-                time.sleep(2 * attempt)
+                err_short = str(e).splitlines()[0][:140]
+                log.warning(f"Skeptic AI batch failed (attempt {attempt}): {err_short}")
+                time.sleep(3 * attempt)
+
+    # Print transparent audit summary sorted by highest AI score first
+    all_verdicts.sort(key=lambda x: (-x[1].score, x[2]))
+    log.info(f"AI Audit breakdown ({len(all_verdicts)} verdicts returned for {len(deals)} candidates):")
+    for d, v, status in all_verdicts[:25]:
+        fp = d.effective_price if d.effective_price is not None else (d.price or 0)
+        log.info(
+            f"  [{status}] {d.key} | {v.score}/10 | fake={v.is_fake_was_price} | "
+            f"AED {fp:,.2f} (was {d.price_before or 0:,.2f}, est {v.real_market_est_aed:,.0f}) | "
+            f"{d.title[:55]} | {v.reason}"
+        )
 
     return approved
 
 
 # --------------------------------------------------------------------------- #
-# Telegram Formatting & Sender (High-Impact 70%+ Steals ONLY)
+# Telegram Formatting & Sender (Logs Exact HTTP Outcome)
 # --------------------------------------------------------------------------- #
 def format_mega_message(d: Deal, v: SkepticVerdict | None, cfg: Config, now: float) -> str:
     esc = html.escape
@@ -1529,8 +1524,10 @@ class Telegram:
                     continue
                 if r.ok:
                     return True
+                log.warning(f"Telegram {method} failed: HTTP {r.status_code} {r.text[:160]}")
                 return False
-            except requests.RequestException:
+            except requests.RequestException as e:
+                log.warning(f"Telegram {method} network error (attempt {attempt}): {type(e).__name__}")
                 time.sleep(2 * attempt)
         return False
 
@@ -1560,7 +1557,6 @@ def run(cfg: Config, debug: bool = False) -> int:
     all_deals: list[Deal] = []
     candidates: list[Deal] = []
     snapshots: dict[str, dict] = {}
-    prev_records: dict[str, sqlite3.Row | None] = {}
     sent_keys: set[str] = set()
     sent_plunge = 0
     blocked_enrich = False
@@ -1605,7 +1601,6 @@ def run(cfg: Config, debug: bool = False) -> int:
                         all_deals.append(d)
 
                         prev = store.get(d.key)
-                        prev_records[d.key] = prev
                         snap = store.snapshot_stats(d.key, sec_now)
                         snapshots[d.key] = snap
                         apply_snapshot_stats(d, snap, cfg)
@@ -1616,7 +1611,6 @@ def run(cfg: Config, debug: bool = False) -> int:
                         if not should_review_70(prev, d, sec_now, cfg):
                             continue
 
-                        # Zero-Delay Dispatch ONLY for real >=55% DB plunges (verified immediately on /dp/ASIN)
                         if d.is_db_plunge and sent_plunge < cfg.max_alerts_per_run and not blocked_enrich:
                             st = enrich_deal(detail_page, d, snap, cfg)
                             if st == "blocked":
@@ -1626,6 +1620,7 @@ def run(cfg: Config, debug: bool = False) -> int:
                                 if not d.market_rejected and tg.send(d, None, time.time()):
                                     sent_plunge += 1
                                     sent_keys.add(d.key)
+                                    log.info(f"INSTANT PLUNGE SENT -> {d.key} | AED {d.effective_price or d.price:,.2f} (was {d.last_price or 0:,.2f}) | {d.title[:60]}")
                                     if not cfg.dry_run:
                                         store.mark_alerted(d.key, d.effective_price or d.price, time.time())
                                         store.commit()
@@ -1634,11 +1629,10 @@ def run(cfg: Config, debug: bool = False) -> int:
                         candidates.append(d)
                     store.commit()
 
-                # Enrich top strict 70%+ candidates on /dp/ASIN
                 candidates = [d for d in candidates if d.key not in sent_keys]
                 candidates.sort(key=mega_priority, reverse=True)
                 to_enrich = candidates[: cfg.max_enrich_items]
-                log.info("Full-Site 70%+ Scan complete -> total seen: %d | strict 70%+ candidates: %d (enriching %d)", len(all_deals), len(candidates), len(to_enrich))
+                log.info(f"Full-Site 70%+ Scan complete -> total seen: {len(all_deals)} | strict 70%+ candidates: {len(candidates)} (enriching {len(to_enrich)})")
 
                 verified_pool: list[Deal] = []
                 for d in to_enrich:
@@ -1658,20 +1652,18 @@ def run(cfg: Config, debug: bool = False) -> int:
                 browser.close()
 
         now = time.time()
-        log.info("Post-enrichment genuine 70%+ candidates for Skeptic AI: %d", len(verified_pool))
+        log.info(f"Post-enrichment genuine 70%+ candidates for Skeptic AI: {len(verified_pool)}")
         if not verified_pool:
-            log.info("Done: %d instant plunges, 0 verified 70%+ steals (zero spam!).", sent_plunge)
+            log.info(f"Done: {sent_plunge} instant plunges, 0 verified 70%+ steals sent.")
             return 0
 
-        # Ruthless Skeptic AI Audit (kills inflated fake "Was" prices & junk)
         approved_map = skeptic_ai_audit(ai_client, cfg, verified_pool)
         approved = sorted(
             ((d, approved_map[d.id]) for d in verified_pool if d.id in approved_map),
             key=lambda dv: (-dv[1].score, -(dv[0].savings_pct or 0), -(dv[0].savings_aed or 0)),
         )
-        log.info("Skeptic AI approved %d / %d (strict 8+/10 bar)", len(approved), len(verified_pool))
+        log.info(f"Skeptic AI approved {len(approved)} / {len(verified_pool)} (min score {cfg.min_ai_score}/10)")
 
-        # Mandatory UAE Market Verification + Send ONLY real steals
         sent_mega = 0
         rem_budget = max(0, cfg.max_alerts_per_run - sent_plunge)
         for d, v in approved:
@@ -1679,13 +1671,14 @@ def run(cfg: Config, debug: bool = False) -> int:
                 break
             market_verifier.verify(d, now)
             if d.market_rejected:
-                log.info("Market Shield KILLED fake 70%+ deal %s (Amazon AED %.2f vs %s AED %.2f)", d.key, d.effective_price or d.price or 0, d.market_store, d.market_price or 0)
+                log.info(f"Market Shield KILLED fake 70%+ deal {d.key} (Amazon AED {d.effective_price or d.price or 0:.2f} vs {d.market_store} AED {d.market_price or 0:.2f})")
                 if not cfg.dry_run:
                     store.mark_reviewed(d.key, d.effective_price or d.price, now)
                 continue
             if tg.send(d, v, now):
                 sent_mega += 1
                 sent_keys.add(d.key)
+                log.info(f"MEGA DEAL SENT -> {d.key} | {v.score}/10 | AED {d.effective_price or d.price:,.2f} | {d.title[:60]}")
                 if not cfg.dry_run:
                     store.mark_alerted(d.key, d.effective_price or d.price, now)
                     store.commit()
@@ -1697,10 +1690,7 @@ def run(cfg: Config, debug: bool = False) -> int:
                     store.mark_reviewed(d.key, d.effective_price or d.price, now)
             store.commit()
 
-        log.info(
-            "Done: %d instant plunges, %d verified 70%+ steals sent | %d fake deals killed by Market Shield",
-            sent_plunge, sent_mega, market_verifier.rejected_fake,
-        )
+        log.info(f"Done: {sent_plunge} instant plunges, {sent_mega} verified 70%+ steals sent | {market_verifier.rejected_fake} fake deals killed by Market Shield")
         return 0
     finally:
         store.commit()
