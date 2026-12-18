@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
-Amazon.ae Full-Site 70%+ Mega-Discount & Glitch Sniper (Zero-Noise + Transparent Audit)
-=======================================================================================
-Scans ALL 22 official Amazon.ae departments + Deals + Outlet + Warehouse in ONE single run
-using Amazon's server-side `pct-off=70-99` filter, eliminates fake "Was" prices and junk,
-logs pre/post filter rejection reasons and every AI verdict transparently, and NEVER locks
-unreviewed products when Gemini returns transient 503 errors.
+Amazon.ae Full-Site Mega-Discount & Glitch Sniper (Sidebar Filter Discovery + Fixed AI Audit)
+=============================================================================================
+Fixes applied from live log analysis:
+1. Dynamically discovers & navigates to Amazon.ae's REAL sidebar discount refinement link
+   (70% Off or more -> 60% -> 50%, EN/AR) instead of relying on ignored `?pct-off=70-99` params.
+2. Removes hardcoded `no_brand_or_proof` drop so real global brands not in regex (e.g., Allbirds)
+   reach Gemini instead of being silently discarded.
+3. Fixes `is_fake_was_price` bug: approves genuine steals (like Levi's @ 89 vs ~140 est) when
+   AI score >= min_ai_score AND real price beats `real_market_est_aed` by >=35%, adding an honest
+   note when Amazon's strikethrough "Was" price looks inflated.
+4. Logs per-department filter status, hit counts, pre/post filter breakdowns, and AI audit rows.
 
 Usage:
     python amazon_mega_70.py
@@ -52,21 +57,21 @@ class Config:
     gemini_model: str = "gemini-3.5-flash-lite"
     market_check_model: str = ""
     live_market_check: bool = False        # Off by default to avoid 429 quota errors on free Search Grounding
-    pct_off_range: str = "70-99"           # Amazon server-side discount filter
-    min_discount_pct: float = 68.0         # Minimum verified discount % (68% catches 70% rounding)
+    min_discount_pct: float = 65.0         # Catches 65-99% genuine mega-discounts (incl. 68.1% Levi's)
     min_db_plunge_pct: float = 55.0        # Real DB price plunge % (triggers instant Zero-Delay dispatch)
     min_price_aed: float = 20.0            # Ignore trivial sub-20 AED junk
     min_ai_score: int = 7                  # Selective quality bar: 7-10/10 real steals (no digest/spam)
     hard_max_market_ratio: float = 0.65    # Must be <=65% of AI's estimated real UAE price (unless DB plunge)
     min_market_beat_pct: float = 20.0      # When live/local market price is found, Amazon must be >=20% cheaper
-    max_enrich_items: int = 70             # Verify up to 70 top candidates on /dp/ASIN per full scan
+    max_enrich_items: int = 80             # Verify up to 80 top candidates on /dp/ASIN per full scan
+    max_ai_items: int = 80                 # Cap items sent to Gemini auditor per run
     max_market_checks: int = 12
     market_cache_hours: int = 24
     max_alerts_per_run: int = 10
     redrop_pct: float = 5.0
     review_ttl_hours: int = 24
     amazon_only: bool = False
-    max_per_page: int = 60
+    max_per_page: int = 70
     page_retries: int = 2
     headless: bool = True
     db_path: str = "deals.db"
@@ -105,21 +110,21 @@ class Config:
             gemini_model=os.environ.get("MEGA_GEMINI_MODEL") or os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite",
             market_check_model=os.environ.get("MARKET_CHECK_MODEL", "").strip(),
             live_market_check=flag("MEGA_LIVE_MARKET_CHECK", False),
-            pct_off_range=os.environ.get("MEGA_PCT_OFF", "").strip() or "70-99",
-            min_discount_pct=num("MEGA_MIN_DISCOUNT", 68.0),
+            min_discount_pct=num("MEGA_MIN_DISCOUNT", 65.0),
             min_db_plunge_pct=num("MEGA_MIN_DB_PLUNGE", 55.0),
             min_price_aed=num("MEGA_MIN_PRICE_AED", 20.0),
             min_ai_score=num("MEGA_MIN_AI_SCORE", 7, int),
             hard_max_market_ratio=num("MEGA_HARD_MARKET_RATIO", 0.65),
             min_market_beat_pct=num("MEGA_MIN_MARKET_BEAT_PCT", 20.0),
-            max_enrich_items=num("MEGA_MAX_ENRICH", 70, int),
+            max_enrich_items=num("MEGA_MAX_ENRICH", 80, int),
+            max_ai_items=num("MEGA_MAX_AI_ITEMS", 80, int),
             max_market_checks=num("MEGA_MAX_MARKET_CHECKS", 12, int),
             market_cache_hours=num("MARKET_CACHE_HOURS", 24, int),
             max_alerts_per_run=num("MEGA_MAX_ALERTS", 10, int),
             redrop_pct=num("REDROP_PCT", 5.0),
             review_ttl_hours=num("MEGA_REVIEW_TTL_HOURS", 24, int),
             amazon_only=flag("MEGA_AMAZON_ONLY", False),
-            max_per_page=num("MEGA_MAX_PER_PAGE", 60, int),
+            max_per_page=num("MEGA_MAX_PER_PAGE", 70, int),
             page_retries=num("PAGE_RETRIES", 2, int),
             headless=os.environ.get("HEADLESS", "1").lower() not in ("0", "false", "no"),
             db_path=os.environ.get("DB_PATH") or "deals.db",
@@ -133,40 +138,43 @@ class Config:
 class Target:
     name: str
     url: str
-    kind: str        # pct_off_dept | deals | outlet | warehouse
+    kind: str        # dept_search | deals | outlet | warehouse
     category: str
     max_pages: int = 1
+    apply_discount_filter: bool = True
 
 
-def build_full_site_70_targets(cfg: Config) -> list[Target]:
-    p = cfg.pct_off_range
+def build_full_site_targets() -> list[Target]:
+    """Base URLs for all 22 official Amazon.ae departments + Deals/Outlet/Warehouse.
+    For dept_search/warehouse, the crawler dynamically clicks/follows Amazon's REAL sidebar discount filter.
+    """
     return [
-        Target("عروض اليوم (خصم 70%+)", f"{BASE_URL}/deals?percentOff=70-", "deals", "deals", max_pages=1),
-        Target("أمازون أوتلت (تصفية المخزون)", f"{BASE_URL}/outlet", "outlet", "outlet", max_pages=1),
-        Target("أمازون ويرهاوس (مستعمل خصم 50%+)", f"{BASE_URL}/s?i=warehouse-deals&low-price=80&pct-off=50-99", "warehouse", "warehouse", max_pages=2),
-        Target("1. الإلكترونيات (خصم 70%+)", f"{BASE_URL}/s?i=electronics&pct-off={p}&low-price=35", "pct_off_dept", "tech", max_pages=2),
-        Target("2. الكمبيوتر واللابتوب (خصم 70%+)", f"{BASE_URL}/s?i=computers&pct-off={p}&low-price=35", "pct_off_dept", "tech", max_pages=2),
-        Target("3. الأجهزة المنزلية الكبيرة (خصم 70%+)", f"{BASE_URL}/s?i=appliances&pct-off={p}&low-price=80", "pct_off_dept", "appliances", max_pages=2),
-        Target("4. المنزل والمطبخ (خصم 70%+)", f"{BASE_URL}/s?i=kitchen&pct-off={p}&low-price=25", "pct_off_dept", "home", max_pages=2),
-        Target("5. السوبرماركت والقهوة (خصم 70%+)", f"{BASE_URL}/s?i=grocery&pct-off={p}&low-price=15", "pct_off_dept", "grocery", max_pages=1),
-        Target("6. الصحة والمنزل والمنظفات (خصم 70%+)", f"{BASE_URL}/s?i=hpc&pct-off={p}&low-price=20", "pct_off_dept", "home", max_pages=1),
-        Target("7. الجمال والعطور والعناية (خصم 70%+)", f"{BASE_URL}/s?i=beauty&pct-off={p}&low-price=20", "pct_off_dept", "beauty", max_pages=2),
-        Target("8. الأزياء والأحذية والساعات (خصم 70%+)", f"{BASE_URL}/s?i=fashion&pct-off={p}&low-price=25", "pct_off_dept", "fashion", max_pages=2),
-        Target("9. منتجات الأطفال والرضّع (خصم 70%+)", f"{BASE_URL}/s?i=baby&pct-off={p}&low-price=25", "pct_off_dept", "baby", max_pages=1),
-        Target("10. الألعاب والليجو والدمى (خصم 70%+)", f"{BASE_URL}/s?i=toys&pct-off={p}&low-price=25", "pct_off_dept", "toys", max_pages=2),
-        Target("11. ألعاب الفيديو (خصم 70%+)", f"{BASE_URL}/s?i=videogames&pct-off={p}&low-price=30", "pct_off_dept", "gaming", max_pages=2),
-        Target("12. السيارات ومستلزماتها (خصم 70%+)", f"{BASE_URL}/s?i=automotive&pct-off={p}&low-price=25", "pct_off_dept", "auto", max_pages=1),
-        Target("13. الرياضة والدراجات والتخييم (خصم 70%+)", f"{BASE_URL}/s?i=sports&pct-off={p}&low-price=30", "pct_off_dept", "sports", max_pages=2),
-        Target("14. العدد وتحسين المنزل (خصم 70%+)", f"{BASE_URL}/s?i=tools&pct-off={p}&low-price=25", "pct_off_dept", "tools", max_pages=2),
-        Target("15. الإضاءة والمصابيح الذكية (خصم 70%+)", f"{BASE_URL}/s?i=lighting&pct-off={p}&low-price=25", "pct_off_dept", "home", max_pages=1),
-        Target("16. الحديقة والخارجية (خصم 70%+)", f"{BASE_URL}/s?i=garden&pct-off={p}&low-price=25", "pct_off_dept", "home", max_pages=1),
-        Target("17. الكتب (خصم 70%+)", f"{BASE_URL}/s?i=stripbooks&pct-off={p}&low-price=15", "pct_off_dept", "books", max_pages=1),
-        Target("18. المستلزمات المكتبية والقرطاسية (خصم 70%+)", f"{BASE_URL}/s?i=office-products&pct-off={p}&low-price=20", "pct_off_dept", "office", max_pages=1),
-        Target("19. مستلزمات الحيوانات الأليفة (خصم 70%+)", f"{BASE_URL}/s?i=pets&pct-off={p}&low-price=20", "pct_off_dept", "pets", max_pages=1),
-        Target("20. الفنون والحرف والخياطة (خصم 70%+)", f"{BASE_URL}/s?i=arts-crafts&pct-off={p}&low-price=20", "pct_off_dept", "arts", max_pages=1),
-        Target("21. الآلات الموسيقية والصوتيات (خصم 70%+)", f"{BASE_URL}/s?i=mi&pct-off={p}&low-price=35", "pct_off_dept", "mi", max_pages=1),
-        Target("22. الصناعي والعلمي (خصم 70%+)", f"{BASE_URL}/s?i=industrial&pct-off={p}&low-price=30", "pct_off_dept", "industrial", max_pages=1),
-        Target("22. البرمجيات (خصم 70%+)", f"{BASE_URL}/s?i=software&pct-off={p}&low-price=25", "pct_off_dept", "tech", max_pages=1),
+        Target("عروض اليوم (Deals)", f"{BASE_URL}/deals", "deals", "deals", max_pages=1, apply_discount_filter=False),
+        Target("أمازون أوتلت (Outlet)", f"{BASE_URL}/outlet", "outlet", "outlet", max_pages=1, apply_discount_filter=False),
+        Target("أمازون ويرهاوس (مستعمل)", f"{BASE_URL}/s?i=warehouse-deals&low-price=80", "warehouse", "warehouse", max_pages=2, apply_discount_filter=True),
+        Target("1. الإلكترونيات", f"{BASE_URL}/s?i=electronics&low-price=35", "dept_search", "tech", max_pages=2),
+        Target("2. الكمبيوتر واللابتوب", f"{BASE_URL}/s?i=computers&low-price=35", "dept_search", "tech", max_pages=2),
+        Target("3. الأجهزة المنزلية الكبيرة", f"{BASE_URL}/s?i=appliances&low-price=80", "dept_search", "appliances", max_pages=2),
+        Target("4. المنزل والمطبخ", f"{BASE_URL}/s?i=kitchen&low-price=25", "dept_search", "home", max_pages=2),
+        Target("5. السوبرماركت والقهوة", f"{BASE_URL}/s?i=grocery&low-price=15", "dept_search", "grocery", max_pages=1),
+        Target("6. الصحة والمنزل والمنظفات", f"{BASE_URL}/s?i=hpc&low-price=20", "dept_search", "home", max_pages=1),
+        Target("7. الجمال والعطور والعناية", f"{BASE_URL}/s?i=beauty&low-price=20", "dept_search", "beauty", max_pages=2),
+        Target("8. الأزياء والأحذية والساعات", f"{BASE_URL}/s?i=fashion&low-price=25", "dept_search", "fashion", max_pages=2),
+        Target("9. منتجات الأطفال والرضّع", f"{BASE_URL}/s?i=baby&low-price=25", "dept_search", "baby", max_pages=1),
+        Target("10. الألعاب والليجو والدمى", f"{BASE_URL}/s?i=toys&low-price=25", "dept_search", "toys", max_pages=2),
+        Target("11. ألعاب الفيديو", f"{BASE_URL}/s?i=videogames&low-price=30", "dept_search", "gaming", max_pages=2),
+        Target("12. السيارات ومستلزماتها", f"{BASE_URL}/s?i=automotive&low-price=25", "dept_search", "auto", max_pages=1),
+        Target("13. الرياضة والدراجات والتخييم", f"{BASE_URL}/s?i=sports&low-price=30", "dept_search", "sports", max_pages=2),
+        Target("14. العدد وتحسين المنزل", f"{BASE_URL}/s?i=tools&low-price=25", "dept_search", "tools", max_pages=2),
+        Target("15. الإضاءة والمصابيح الذكية", f"{BASE_URL}/s?i=lighting&low-price=25", "dept_search", "home", max_pages=1),
+        Target("16. الحديقة والخارجية", f"{BASE_URL}/s?i=garden&low-price=25", "dept_search", "home", max_pages=1),
+        Target("17. الكتب", f"{BASE_URL}/s?i=stripbooks&low-price=15", "dept_search", "books", max_pages=1),
+        Target("18. المستلزمات المكتبية والقرطاسية", f"{BASE_URL}/s?i=office-products&low-price=20", "dept_search", "office", max_pages=1),
+        Target("19. مستلزمات الحيوانات الأليفة", f"{BASE_URL}/s?i=pets&low-price=20", "dept_search", "pets", max_pages=1),
+        Target("20. الفنون والحرف والخياطة", f"{BASE_URL}/s?i=arts-crafts&low-price=20", "dept_search", "arts", max_pages=1),
+        Target("21. الآلات الموسيقية والصوتيات", f"{BASE_URL}/s?i=mi&low-price=35", "dept_search", "mi", max_pages=1),
+        Target("22. الصناعي والعلمي", f"{BASE_URL}/s?i=industrial&low-price=30", "dept_search", "industrial", max_pages=1),
+        Target("22. البرمجيات", f"{BASE_URL}/s?i=software&low-price=25", "dept_search", "tech", max_pages=1),
     ]
 
 
@@ -270,6 +278,7 @@ _JUNK_ITEM_RE = re.compile(
     re.I,
 )
 
+# Used purely for priority sorting before enrichment/AI (NEVER used to silently kill items!)
 _TOP_BRANDS_RE = re.compile(
     r"\b(?:"
     r"apple|iphone|ipad|airpods|macbook|samsung|galaxy|sony|playstation|nintendo|xbox|lg|tcl|hisense|xiaomi|huawei|honor|oneplus|google\s*pixel|nothing|kindle|"
@@ -283,11 +292,12 @@ _TOP_BRANDS_RE = re.compile(
     r"lavazza|illy|kimbo|segafredo|starbucks|davidoff|lindt|ferrero|lego|contigo|hydro\s*flask|yeti|thermos|"
     r"spartan|trinx|trek|giant|shimano|schwinn|wilson|yonex|brembo|denso|ngk|castrol|mobil\s*1|meguiar'?s|3m|70mai|viofo|"
     r"nike|adidas|puma|new\s*balance|skechers|asics|under\s*armour|timberland|crocs|clarks|dockers|birkenstock|vans|converse|reebok|"
+    r"allbirds|hoka|salomon|brooks|on\s*running|merrell|columbia|north\s*face|patagonia|isdin|"
     r"tommy\s*hilfiger|calvin\s*klein|lacoste|levi'?s|jack\s*(?:&|and)\s*jones|boss|ralph\s*lauren|mango|guess|aldo|carter'?s|chicco|graco|samsonite|american\s*tourister|"
     r"dior|chanel|versace|gucci|prada|burberry|givenchy|yves\s*saint\s*laurent|ysl|jo\s*malone|creed|lattafa|armaf|rasasi"
     r")\b|"
     r"(?:أبل|آيفون|آيباد|سامسونج|سوني|بلايستيشن|نينتندو|إل\s*جي|شاومي|هواوي|لينوفو|أسوس|إتش\s*بي|ديل|كيندل|"
-    r"أنكر|يوجرين|لوجيتك|سانديسك|فيليبس|ديلونجي|براون|تيفال|بوش|نينجا|دايسون|نايك|أديداس|بوما|سكيتشرز|كلاركس|دوكرز|جاك\s*(?:أند|اند|&)\s*جونز|لافازا|إيلي|سيرافي)",
+    r"أنكر|يوجرين|لوجيتك|سانديسك|فيليبس|ديلونجي|براون|تيفال|بوش|نينجا|دايسون|نايك|أديداس|بوما|سكيتشرز|كلاركس|دوكرز|جاك\s*(?:أند|اند|&)\s*جونز|لافازا|إيلي|سيرافي|ليفايز)",
     re.I,
 )
 
@@ -801,9 +811,9 @@ class Store:
 
 
 # --------------------------------------------------------------------------- #
-# Strict Candidate Filter with Explicit Rejection Reasons
+# Candidate Filter (NO hardcoded brand gate — Gemini evaluates brands!)
 # --------------------------------------------------------------------------- #
-def reject_reason_70(d: Deal, cfg: Config, post_enrich: bool = False) -> str:
+def reject_reason_mega(d: Deal, cfg: Config) -> str:
     if d.price is None:
         return "no_price"
     if d.price < cfg.min_price_aed:
@@ -820,23 +830,17 @@ def reject_reason_70(d: Deal, cfg: Config, post_enrich: bool = False) -> str:
         return "low_rating"
     if d.is_db_plunge:
         return ""
-    if (d.variant_drop_pct or 0) >= 60.0 and has_reputable_brand(d.title):
+    if (d.variant_drop_pct or 0) >= 60.0:
         return ""
-    if d.kind == "warehouse" and (d.savings_pct or d.discount_pct or 0) >= 55.0 and (has_reputable_brand(d.title) or d.price >= 120):
+    if d.kind == "warehouse" and (d.savings_pct or d.discount_pct or 0) >= 50.0 and d.price >= 100:
         return ""
     eff_pct = d.savings_pct or d.discount_pct or 0.0
     if eff_pct < cfg.min_discount_pct:
         return f"disc_below_{cfg.min_discount_pct:g}"
-    if post_enrich:
-        branded = has_reputable_brand(d.title)
-        amz_sold = d.sold_by_amazon is True
-        solid_proof = (d.rating or 0) >= 4.0 and (d.reviews_count or 0) >= 15
-        if not (branded or amz_sold or solid_proof):
-            return "no_brand_or_proof"
     return ""
 
 
-def should_review_70(prev, d: Deal, now: float, cfg: Config) -> bool:
+def should_review_mega(prev, d: Deal, now: float, cfg: Config) -> bool:
     if prev is None:
         return True
     curr_p = d.effective_price if d.effective_price is not None else d.price
@@ -864,7 +868,7 @@ def mega_priority(d: Deal) -> float:
         score += 50
     elif (d.savings_aed or 0) >= 200:
         score += 25
-    if (d.rating or 0) >= 4.2 and (d.reviews_count or 0) >= 30:
+    if (d.rating or 0) >= 4.2 and (d.reviews_count or 0) >= 20:
         score += 30
     if d.is_all_time_low:
         score += 35
@@ -1031,7 +1035,7 @@ Respond ONLY with JSON:
 
 
 # --------------------------------------------------------------------------- #
-# Scraping & /dp/ASIN Verification
+# Scraping with Dynamic Sidebar Discount Filter Discovery + /dp/ASIN Details
 # --------------------------------------------------------------------------- #
 CARD_SELECTOR = (
     '[data-testid="product-card"], '
@@ -1041,6 +1045,29 @@ CARD_SELECTOR = (
     '.octopus-pc-item, '
     'div[data-asin]:not([data-asin=""])'
 )
+
+JS_EXTRACT_DISCOUNT_LINKS = r"""
+() => {
+  const out = [];
+  const seen = new Set();
+  const links = document.querySelectorAll('#s-refinements a, a[href*="pct-off"]');
+  for (const a of links) {
+    const href = a.getAttribute('href') || '';
+    if (!href || href.includes('/dp/') || href.includes('javascript:')) continue;
+    const rawTxt = (a.innerText || a.textContent || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const isPct = /pct-off/i.test(href) || /\d{1,2}\s*%\s*(?:off|or\s+more)/i.test(rawTxt) || /(?:خصم\s*\d{1,2}\s*%|%\s*أو\s*أكثر)/.test(rawTxt);
+    if (!isPct) continue;
+    const m = rawTxt.match(/(\d{1,2})\s*%/);
+    const pct = m ? parseInt(m[1], 10) : 0;
+    if (pct < 25 || pct > 95) continue;
+    if (!seen.has(href)) {
+      seen.add(href);
+      out.push({ href, text: rawTxt.slice(0, 60), pct });
+    }
+  }
+  return out;
+}
+"""
 
 JS_EXTRACT = r"""
 els => els.map(e => {
@@ -1189,27 +1216,71 @@ def find_next_page(page, next_num: int) -> str | None:
         return None
 
 
+def pick_best_discount_link(links: list[dict], target_kind: str) -> dict | None:
+    if not links:
+        return None
+    # Prefer highest discount tier (70% > 60% > 50% > 40% > 25%)
+    links_sorted = sorted(links, key=lambda x: -int(x.get("pct") or 0))
+    if target_kind == "warehouse":
+        good = [x for x in links_sorted if int(x.get("pct") or 0) >= 50]
+        return good[0] if good else links_sorted[0]
+    preferred = [x for x in links_sorted if 50 <= int(x.get("pct") or 0) <= 90]
+    return preferred[0] if preferred else links_sorted[0]
+
+
 def fetch_target(page, target: Target, cfg: Config) -> list[dict] | None:
     all_rows: dict[str, dict] = {}
     url = target.url
     is_inf = target.kind in ("deals", "outlet")
+    applied_filter_label = ""
 
+    # Step A: Open base department page & follow Amazon's REAL sidebar discount refinement link
+    if target.apply_discount_filter:
+        try:
+            resp = page.goto(url, timeout=35_000, wait_until="domcontentloaded")
+            if resp and resp.status >= 400:
+                log.warning(f"{target.name}: HTTP {resp.status}")
+                return None
+            if is_blocked(page):
+                log.warning(f"{target.name}: blocked/captcha")
+                return None
+            try:
+                page.wait_for_selector('#s-refinements, a[href*="pct-off"]', timeout=10_000)
+            except PWTimeout:
+                pass
+            disc_links = page.evaluate(JS_EXTRACT_DISCOUNT_LINKS)
+            chosen = pick_best_discount_link(disc_links, target.kind)
+            if chosen:
+                url = urljoin(BASE_URL, chosen["href"])
+                applied_filter_label = f"{chosen['text']} ({chosen['pct']}%)"
+            else:
+                log.info(f"  [NO_SIDEBAR_FILTER] {target.name} (no >=25% discount link found in sidebar)")
+        except Exception as e:
+            log.warning(f"{target.name} sidebar check failed: {e}")
+
+    # Step B: Crawl filtered pages (skip re-navigation on p1 if no redirect filter was applied)
     for pnum in range(1, target.max_pages + 1):
         ok = False
         for attempt in range(1, cfg.page_retries + 1):
             try:
-                log.info(f"Scanning {target.name} (p{pnum}/{target.max_pages})")
-                resp = page.goto(url, timeout=35_000, wait_until="domcontentloaded")
-                if resp and resp.status >= 400:
-                    raise ScrapeError(f"HTTP {resp.status}")
-                if is_blocked(page):
-                    raise ScrapeError("captcha/block")
+                need_goto = (pnum > 1) or (not target.apply_discount_filter) or bool(applied_filter_label)
+                if need_goto:
+                    suffix = f" [filter: {applied_filter_label}]" if (pnum == 1 and applied_filter_label) else ""
+                    log.info(f"Scanning {target.name} (p{pnum}/{target.max_pages}){suffix}")
+                    resp = page.goto(url, timeout=35_000, wait_until="domcontentloaded")
+                    if resp and resp.status >= 400:
+                        raise ScrapeError(f"HTTP {resp.status}")
+                    if is_blocked(page):
+                        raise ScrapeError("captcha/block")
+                else:
+                    log.info(f"Scanning {target.name} (p1/{target.max_pages}) [unfiltered fallback]")
+
                 try:
                     page.wait_for_selector(CARD_SELECTOR, timeout=14_000)
                 except PWTimeout:
                     return list(all_rows.values())
 
-                rounds = 35 if is_inf else 6
+                rounds = 35 if is_inf else 7
                 stale = 0
                 seen_page: dict[str, dict] = {}
                 for r_idx in range(rounds):
@@ -1335,24 +1406,24 @@ def enrich_deal(page, d: Deal, snap: dict | None, cfg: Config) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Balanced Skeptic AI Auditor (Returns approved + reviewed_ids; 4 retries)
+# Fixed Skeptic AI Auditor (Anchored on REAL Market Price, Not Stripped Was!)
 # --------------------------------------------------------------------------- #
 def skeptic_ai_audit(client, cfg: Config, deals: list[Deal]) -> tuple[dict[int, SkepticVerdict], set[int]]:
-    system_prompt = f"""You are a sharp, fair, skeptical UAE market reseller auditing Amazon.ae "70-99% off" listings.
+    system_prompt = f"""You are a sharp, fair, skeptical UAE market reseller auditing heavily discounted Amazon.ae listings.
 Return ONE verdict object for EVERY input item (never omit any id!).
 
 For EACH item:
-1. First estimate `real_market_est_aed`: the normal everyday UAE street/Noon/Amazon.ae price (IGNORE `claimed_was_aed` if it looks inflated).
-2. Set `is_fake_was_price = true` ONLY when `claimed_was_aed` is clearly artificially inflated OR the product is cheap no-name/drop-shipped filler disguised with a fake discount.
-3. Score 1-10 based on how genuinely attractive `price_aed` (or `price_after_coupon_aed`) is compared to `real_market_est_aed`:
-   - 9-10: Rare steal / pricing error / recognizable brand at ~60-85% below its real UAE price.
-   - 8: Strong genuine mega-discount on a useful, reputable brand or verified DB plunge.
-   - 7: Solid, genuinely cheap deal well below real UAE retail (~35-55% below real market) that a smart buyer would seriously consider.
-   - 1-6: Fake inflated Was price, unknown low-quality junk, weird niche spare part, or ordinary retail price disguised as 70%+ off.
+1. First estimate `real_market_est_aed`: the normal everyday UAE street/mall/Noon/Amazon.ae price (IGNORE `claimed_was_aed` if it looks inflated).
+2. Set `is_fake_was_price = true` if `claimed_was_aed` is noticeably inflated above normal UAE prices (note: a genuine brand deal can STILL be a great buy even if `claimed_was_aed` is exaggerated!).
+3. Score 1-10 strictly on how good `price_aed` (or `price_after_coupon_aed`) is compared to `real_market_est_aed`:
+   - 9-10: Rare steal / pricing error / well-known global brand (e.g. Allbirds, Levi's, Sony, Dyson, Bosch, Nike) far below its real UAE price.
+   - 8: Strong genuine steal (~35-65% below real UAE retail) on a real, desirable brand or verified DB plunge.
+   - 7: Solid, genuinely cheap buy clearly beating real UAE retail (~35%+ cheaper) that a smart shopper would gladly buy.
+   - 1-6: Ordinary retail price disguised as a massive discount, cheap unknown drop-shipped filler, or weird niche spare part.
 
 Rules:
 - Judge strictly on REAL Amazon price (`price_aed` / `price_after_coupon_aed`), NEVER bank promos.
-- Write `reason` in crisp Arabic (max 110 chars) comparing real UAE value vs current price."""
+- Write `reason` in crisp Arabic (max 110 chars) comparing real UAE market value vs current price."""
 
     for i, d in enumerate(deals):
         d.id = i
@@ -1414,15 +1485,21 @@ Rules:
                     reviewed_ids.add(v.id)
                     d = by_id[v.id]
                     fp = d.effective_price if d.effective_price is not None else (d.price or 0.0)
-                    if v.is_fake_was_price:
-                        status = "FAKE_WAS"
-                    elif v.score < cfg.min_ai_score:
+                    beats_real_est = (v.real_market_est_aed > 0 and fp <= v.real_market_est_aed * cfg.hard_max_market_ratio)
+
+                    if v.score < cfg.min_ai_score:
                         status = "LOW_SCORE"
-                    elif v.real_market_est_aed > 0 and fp > v.real_market_est_aed * cfg.hard_max_market_ratio and not d.is_db_plunge:
-                        status = "RATIO_REJECT"
-                    else:
-                        status = "APPROVED"
+                    elif d.is_db_plunge:
+                        status = "APPROVED_PLUNGE"
                         approved[v.id] = v
+                    elif beats_real_est:
+                        # Approve even if strikethrough "Was" price is exaggerated — as long as REAL price beats real market!
+                        status = "APPROVED_INFLATED_WAS" if v.is_fake_was_price else "APPROVED"
+                        approved[v.id] = v
+                    elif v.is_fake_was_price:
+                        status = "FAKE_WAS"
+                    else:
+                        status = "RATIO_REJECT"
                     all_verdicts.append((d, v, status))
                 break
             except Exception as e:
@@ -1434,10 +1511,10 @@ Rules:
 
     all_verdicts.sort(key=lambda x: (-x[1].score, x[2]))
     log.info(f"AI Audit breakdown ({len(all_verdicts)} verdicts / {len(reviewed_ids)} reviewed of {len(deals)} candidates):")
-    for d, v, status in all_verdicts[:25]:
+    for d, v, status in all_verdicts[:30]:
         fp = d.effective_price if d.effective_price is not None else (d.price or 0.0)
         log.info(
-            f"  [{status}] {d.key} | {v.score}/10 | fake={v.is_fake_was_price} | "
+            f"  [{status}] {d.key} | {v.score}/10 | fake_was={v.is_fake_was_price} | "
             f"AED {fp:,.2f} (was {d.price_before or 0:,.2f}, est {v.real_market_est_aed:,.0f}) | "
             f"{d.title[:55]} | {v.reason}"
         )
@@ -1446,7 +1523,7 @@ Rules:
 
 
 # --------------------------------------------------------------------------- #
-# Telegram Formatting & Sender (Logs Exact HTTP Outcome)
+# Telegram Formatting & Sender (Shows Transparent Inflated-Was Warning)
 # --------------------------------------------------------------------------- #
 def format_mega_message(d: Deal, v: SkepticVerdict | None, cfg: Config, now: float) -> str:
     esc = html.escape
@@ -1456,16 +1533,16 @@ def format_mega_message(d: Deal, v: SkepticVerdict | None, cfg: Config, now: flo
     if d.is_db_plunge:
         header = f"🚨🚨 <b>انهيار سعري فوري (غلطة تسعير)</b>\n📍 {esc(d.source)}"
     else:
-        header = f"💣🔥 <b>قناص الـ 70%+ — خصم حقيقي موثّق ({pct_show:g}%)</b>\n📍 {esc(d.source)}"
+        header = f"💣🔥 <b>قناص الخصومات الضخمة ({pct_show:g}%)</b>\n📍 {esc(d.source)}"
 
     lines = [header, "", f"📦 <b>{esc(d.title)}</b>"]
 
     if d.price_before and final_p and d.price_before > final_p:
         lbl = "سعر أمازون بعد الكوبون" if d.coupon_savings_aed else "سعر أمازون الحالي"
-        lines.append(f"💵 السعر قبل: <s>AED {d.price_before:,.2f}</s>")
+        lines.append(f"💵 السعر قبل (المعلن): <s>AED {d.price_before:,.2f}</s>")
         lines.append(f"💰 {lbl}: <b>AED {final_p:,.2f}</b>")
         if d.savings_aed and d.savings_pct:
-            lines.append(f"💸 التوفير الحقيقي: <b>{d.savings_pct:g}%</b> (بقيمة <b>AED {d.savings_aed:,.2f}</b>)")
+            lines.append(f"💸 التوفير المعلن: <b>{d.savings_pct:g}%</b> (AED {d.savings_aed:,.2f})")
     else:
         lines.append(f"💰 سعر أمازون الحالي: <b>AED {final_p:,.2f}</b>")
 
@@ -1490,7 +1567,11 @@ def format_mega_message(d: Deal, v: SkepticVerdict | None, cfg: Config, now: flo
             f"<b>أمازون أرخص بـ AED {d.market_diff_aed:,.2f} (-{d.market_diff_pct:g}%)</b> ✅"
         )
     elif v and v.real_market_est_aed > final_p:
-        lines.append(f"🏷️ السعر السوقي الحقيقي التقديري: ~AED {v.real_market_est_aed:,.0f}")
+        real_disc = round((1 - final_p / v.real_market_est_aed) * 100, 1)
+        lines.append(f"🏷️ السعر السوقي الحقيقي التقديري: <b>~AED {v.real_market_est_aed:,.0f}</b> (توفير فعلي ~{real_disc:g}%)")
+
+    if v and v.is_fake_was_price:
+        lines.append("⚠️ ملاحظة: السعر المشطوب على أمازون مبالغ فيه — التقييم مبني على السعر السوقي الحقيقي.")
 
     if d.last_price and d.price and d.price < d.last_price:
         ago = format_time_ago(d.last_price_ts, now)
@@ -1551,7 +1632,7 @@ class Telegram:
 
 
 # --------------------------------------------------------------------------- #
-# Main Full-Site 70%+ Orchestrator
+# Main Full-Site Orchestrator
 # --------------------------------------------------------------------------- #
 def run(cfg: Config, debug: bool = False) -> int:
     store = Store(cfg.db_path)
@@ -1560,7 +1641,7 @@ def run(cfg: Config, debug: bool = False) -> int:
     start_now = time.time()
     local_comp = load_local_competitors(cfg.db_path, start_now)
     market_verifier = MarketVerifier(cfg, store, local_comp, ai_client)
-    targets = build_full_site_70_targets(cfg)
+    targets = build_full_site_targets()
 
     all_deals: list[Deal] = []
     candidates: list[Deal] = []
@@ -1598,11 +1679,12 @@ def run(cfg: Config, debug: bool = False) -> int:
                 seen: set[str] = set()
                 for idx, target in enumerate(targets):
                     if idx:
-                        time.sleep(random.uniform(0.7, 1.4))
+                        time.sleep(random.uniform(0.7, 1.3))
                     rows = fetch_target(page, target, cfg)
                     if not rows:
                         continue
                     sec_now = time.time()
+                    dept_hits = 0
                     for raw in rows:
                         d = parse_card(raw, target)
                         if d is None or d.key in seen:
@@ -1616,19 +1698,20 @@ def run(cfg: Config, debug: bool = False) -> int:
                         apply_snapshot_stats(d, snap, cfg)
                         store.record_price(d, sec_now)
 
-                        r_pre = reject_reason_70(d, cfg, post_enrich=False)
+                        r_pre = reject_reason_mega(d, cfg)
                         if r_pre:
                             pre_drops[r_pre] = pre_drops.get(r_pre, 0) + 1
                             continue
-                        if not should_review_70(prev, d, sec_now, cfg):
+                        if not should_review_mega(prev, d, sec_now, cfg):
                             pre_drops["db_locked"] = pre_drops.get("db_locked", 0) + 1
                             continue
 
+                        dept_hits += 1
                         if d.is_db_plunge and sent_plunge < cfg.max_alerts_per_run and not blocked_enrich:
                             st = enrich_deal(detail_page, d, snap, cfg)
                             if st == "blocked":
                                 blocked_enrich = True
-                            elif st == "ok" and d.is_db_plunge and not reject_reason_70(d, cfg, post_enrich=True):
+                            elif st == "ok" and d.is_db_plunge and not reject_reason_mega(d, cfg):
                                 market_verifier.verify(d, time.time())
                                 fp_show = d.effective_price if d.effective_price is not None else (d.price or 0.0)
                                 if d.market_rejected:
@@ -1654,13 +1737,15 @@ def run(cfg: Config, debug: bool = False) -> int:
                                     time.sleep(0.8)
                                     continue
                         candidates.append(d)
+                    if dept_hits:
+                        log.info(f"  -> {target.name}: {dept_hits} raw hits passed >={cfg.min_discount_pct:g}% / plunge filter")
                     store.commit()
 
                 candidates = [d for d in candidates if d.key not in handled_keys]
                 candidates.sort(key=mega_priority, reverse=True)
                 to_enrich = candidates[: cfg.max_enrich_items]
                 log.info(f"Pre-filter breakdown: {pre_drops}")
-                log.info(f"Full-Site 70%+ Scan complete -> total seen: {len(all_deals)} | strict 70%+ candidates: {len(candidates)} (enriching {len(to_enrich)})")
+                log.info(f"Full-Site Scan complete -> total seen: {len(all_deals)} | candidates: {len(candidates)} (enriching {len(to_enrich)})")
 
                 verified_pool: list[Deal] = []
                 for d in to_enrich:
@@ -1671,8 +1756,8 @@ def run(cfg: Config, debug: bool = False) -> int:
                             blocked_enrich = True
                         else:
                             store.record_price(d, time.time())
-                        time.sleep(random.uniform(0.5, 0.95))
-                    r_post = reject_reason_70(d, cfg, post_enrich=True)
+                        time.sleep(random.uniform(0.45, 0.9))
+                    r_post = reject_reason_mega(d, cfg)
                     if not r_post:
                         verified_pool.append(d)
                     else:
@@ -1689,18 +1774,21 @@ def run(cfg: Config, debug: bool = False) -> int:
         now = time.time()
         if post_drops:
             log.info(f"Post-enrich drop summary: {post_drops}")
-        log.info(f"Post-enrichment genuine 70%+ candidates for Skeptic AI: {len(verified_pool)}")
-        if not verified_pool:
-            log.info(f"Done: {sent_plunge} instant plunges, 0 verified 70%+ steals sent.")
+
+        verified_pool.sort(key=mega_priority, reverse=True)
+        ai_pool = verified_pool[: cfg.max_ai_items]
+        log.info(f"Post-enrichment genuine candidates for Skeptic AI: {len(ai_pool)} (of {len(verified_pool)})")
+        if not ai_pool:
+            log.info(f"Done: {sent_plunge} instant plunges, 0 verified mega deals sent.")
             return 0
 
-        approved_map, reviewed_ids = skeptic_ai_audit(ai_client, cfg, verified_pool)
+        approved_map, reviewed_ids = skeptic_ai_audit(ai_client, cfg, ai_pool)
         approved = sorted(
-            ((d, approved_map[d.id]) for d in verified_pool if d.id in approved_map),
+            ((d, approved_map[d.id]) for d in ai_pool if d.id in approved_map),
             key=lambda dv: (-dv[1].score, -(dv[0].savings_pct or 0), -(dv[0].savings_aed or 0)),
         )
         approved_keys = {d.key for d, _ in approved}
-        log.info(f"Skeptic AI approved {len(approved)} / {len(verified_pool)} (reviewed={len(reviewed_ids)}, min score {cfg.min_ai_score}/10)")
+        log.info(f"Skeptic AI approved {len(approved)} / {len(ai_pool)} (reviewed={len(reviewed_ids)}, min score {cfg.min_ai_score}/10)")
 
         sent_mega = 0
         rem_budget = max(0, cfg.max_alerts_per_run - sent_plunge)
@@ -1711,7 +1799,7 @@ def run(cfg: Config, debug: bool = False) -> int:
             fp_show = d.effective_price if d.effective_price is not None else (d.price or 0.0)
             if d.market_rejected:
                 log.info(
-                    f"Market Shield KILLED fake 70%+ deal {d.key} "
+                    f"Market Shield KILLED deal {d.key} "
                     f"(Amazon AED {fp_show:.2f} vs {d.market_store} AED {d.market_price or 0:.2f})"
                 )
                 if not cfg.dry_run:
@@ -1726,14 +1814,13 @@ def run(cfg: Config, debug: bool = False) -> int:
                     store.commit()
             time.sleep(1.0)
 
-        # Only lock items that Gemini actually reviewed and did NOT defer due to alert cap
         if not cfg.dry_run:
-            for d in verified_pool:
+            for d in ai_pool:
                 if d.id in reviewed_ids and d.key not in handled_keys and (d.key not in approved_keys or d.market_rejected):
                     store.mark_reviewed(d.key, d.effective_price or d.price, now)
             store.commit()
 
-        log.info(f"Done: {sent_plunge} instant plunges, {sent_mega} verified 70%+ steals sent | {market_verifier.rejected_fake} fake deals killed by Market Shield")
+        log.info(f"Done: {sent_plunge} instant plunges, {sent_mega} verified mega deals sent | {market_verifier.rejected_fake} fake deals killed by Market Shield")
         return 0
     finally:
         store.commit()
@@ -1741,7 +1828,7 @@ def run(cfg: Config, debug: bool = False) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Amazon.ae Full-Site 70%+ Mega-Discount Sniper")
+    ap = argparse.ArgumentParser(description="Amazon.ae Full-Site Mega-Discount Sniper")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--debug", action="store_true")
     args = ap.parse_args(argv)
