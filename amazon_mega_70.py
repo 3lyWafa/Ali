@@ -4,7 +4,8 @@ Amazon.ae Full-Site 70%+ Mega-Discount & Glitch Sniper (Zero-Noise + Transparent
 =======================================================================================
 Scans ALL 22 official Amazon.ae departments + Deals + Outlet + Warehouse in ONE single run
 using Amazon's server-side `pct-off=70-99` filter, eliminates fake "Was" prices and junk,
-and logs every AI verdict and Telegram send result transparently.
+logs pre/post filter rejection reasons and every AI verdict transparently, and NEVER locks
+unreviewed products when Gemini returns transient 503 errors.
 
 Usage:
     python amazon_mega_70.py
@@ -800,39 +801,39 @@ class Store:
 
 
 # --------------------------------------------------------------------------- #
-# Strict Candidate Filter (70%+ ONLY or 55%+ Real DB Plunge)
+# Strict Candidate Filter with Explicit Rejection Reasons
 # --------------------------------------------------------------------------- #
-def passes_strict_70_filter(d: Deal, cfg: Config, post_enrich: bool = False) -> bool:
-    if d.price is None or d.price < cfg.min_price_aed:
-        return False
+def reject_reason_70(d: Deal, cfg: Config, post_enrich: bool = False) -> str:
+    if d.price is None:
+        return "no_price"
+    if d.price < cfg.min_price_aed:
+        return "below_min_price"
     if d.in_stock is False:
-        return False
-    if is_junk_item(d.title) or "acceptable" in d.condition.lower():
-        return False
+        return "out_of_stock"
+    if is_junk_item(d.title):
+        return "junk"
+    if "acceptable" in d.condition.lower():
+        return "acceptable_cond"
     if cfg.amazon_only and d.kind != "warehouse" and d.sold_by_amazon is False:
-        return False
+        return "not_amazon_seller"
     if d.rating is not None and d.rating < 3.8 and (d.reviews_count or 0) >= 8:
-        return False
-
+        return "low_rating"
     if d.is_db_plunge:
-        return True
+        return ""
     if (d.variant_drop_pct or 0) >= 60.0 and has_reputable_brand(d.title):
-        return True
+        return ""
     if d.kind == "warehouse" and (d.savings_pct or d.discount_pct or 0) >= 55.0 and (has_reputable_brand(d.title) or d.price >= 120):
-        return True
-
+        return ""
     eff_pct = d.savings_pct or d.discount_pct or 0.0
     if eff_pct < cfg.min_discount_pct:
-        return False
-
+        return f"disc_below_{cfg.min_discount_pct:g}"
     if post_enrich:
         branded = has_reputable_brand(d.title)
         amz_sold = d.sold_by_amazon is True
         solid_proof = (d.rating or 0) >= 4.0 and (d.reviews_count or 0) >= 15
         if not (branded or amz_sold or solid_proof):
-            return False
-
-    return True
+            return "no_brand_or_proof"
+    return ""
 
 
 def should_review_70(prev, d: Deal, now: float, cfg: Config) -> bool:
@@ -1334,9 +1335,9 @@ def enrich_deal(page, d: Deal, snap: dict | None, cfg: Config) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Balanced Skeptic AI Auditor (Eliminates Fakes, Logs Every Verdict!)
+# Balanced Skeptic AI Auditor (Returns approved + reviewed_ids; 4 retries)
 # --------------------------------------------------------------------------- #
-def skeptic_ai_audit(client, cfg: Config, deals: list[Deal]) -> dict[int, SkepticVerdict]:
+def skeptic_ai_audit(client, cfg: Config, deals: list[Deal]) -> tuple[dict[int, SkepticVerdict], set[int]]:
     system_prompt = f"""You are a sharp, fair, skeptical UAE market reseller auditing Amazon.ae "70-99% off" listings.
 Return ONE verdict object for EVERY input item (never omit any id!).
 
@@ -1356,6 +1357,7 @@ Rules:
     for i, d in enumerate(deals):
         d.id = i
     approved: dict[int, SkepticVerdict] = {}
+    reviewed_ids: set[int] = set()
     all_verdicts: list[tuple[Deal, SkepticVerdict, str]] = []
 
     for start in range(0, len(deals), 25):
@@ -1395,19 +1397,23 @@ Rules:
             response_schema=list[SkepticVerdict],
             temperature=0.2,
         )
-        for attempt in range(1, 3):
+        for attempt in range(1, 5):
             try:
                 resp = client.models.generate_content(model=cfg.gemini_model, contents=payload, config=config)
                 parsed = getattr(resp, "parsed", None)
                 if parsed is None:
-                    parsed = [SkepticVerdict(**x) for x in json.loads(resp.text)]
+                    raw_text = getattr(resp, "text", None) or ""
+                    if not raw_text.strip():
+                        raise ValueError("empty response from Gemini")
+                    parsed = [SkepticVerdict(**x) for x in json.loads(raw_text)]
                 valid_ids = {d.id for d in batch}
                 by_id = {d.id: d for d in batch}
                 for v in parsed:
                     if v.id not in valid_ids:
                         continue
+                    reviewed_ids.add(v.id)
                     d = by_id[v.id]
-                    fp = d.effective_price if d.effective_price is not None else (d.price or 0)
+                    fp = d.effective_price if d.effective_price is not None else (d.price or 0.0)
                     if v.is_fake_was_price:
                         status = "FAKE_WAS"
                     elif v.score < cfg.min_ai_score:
@@ -1421,21 +1427,22 @@ Rules:
                 break
             except Exception as e:
                 err_short = str(e).splitlines()[0][:140]
-                log.warning(f"Skeptic AI batch failed (attempt {attempt}): {err_short}")
-                time.sleep(3 * attempt)
+                log.warning(f"Skeptic AI batch failed (attempt {attempt}/4): {err_short}")
+                if attempt < 4:
+                    wait_s = min(30.0, (4.0 * (2 ** (attempt - 1))) + random.uniform(0.5, 2.0))
+                    time.sleep(wait_s)
 
-    # Print transparent audit summary sorted by highest AI score first
     all_verdicts.sort(key=lambda x: (-x[1].score, x[2]))
-    log.info(f"AI Audit breakdown ({len(all_verdicts)} verdicts returned for {len(deals)} candidates):")
+    log.info(f"AI Audit breakdown ({len(all_verdicts)} verdicts / {len(reviewed_ids)} reviewed of {len(deals)} candidates):")
     for d, v, status in all_verdicts[:25]:
-        fp = d.effective_price if d.effective_price is not None else (d.price or 0)
+        fp = d.effective_price if d.effective_price is not None else (d.price or 0.0)
         log.info(
             f"  [{status}] {d.key} | {v.score}/10 | fake={v.is_fake_was_price} | "
             f"AED {fp:,.2f} (was {d.price_before or 0:,.2f}, est {v.real_market_est_aed:,.0f}) | "
             f"{d.title[:55]} | {v.reason}"
         )
 
-    return approved
+    return approved, reviewed_ids
 
 
 # --------------------------------------------------------------------------- #
@@ -1443,7 +1450,7 @@ Rules:
 # --------------------------------------------------------------------------- #
 def format_mega_message(d: Deal, v: SkepticVerdict | None, cfg: Config, now: float) -> str:
     esc = html.escape
-    final_p = d.effective_price if d.effective_price is not None else d.price
+    final_p = d.effective_price if d.effective_price is not None else (d.price or 0.0)
     pct_show = d.savings_pct or d.discount_pct or d.instant_drop_pct or 0
 
     if d.is_db_plunge:
@@ -1457,7 +1464,8 @@ def format_mega_message(d: Deal, v: SkepticVerdict | None, cfg: Config, now: flo
         lbl = "سعر أمازون بعد الكوبون" if d.coupon_savings_aed else "سعر أمازون الحالي"
         lines.append(f"💵 السعر قبل: <s>AED {d.price_before:,.2f}</s>")
         lines.append(f"💰 {lbl}: <b>AED {final_p:,.2f}</b>")
-        lines.append(f"💸 التوفير الحقيقي: <b>{d.savings_pct:g}%</b> (بقيمة <b>AED {d.savings_aed:,.2f}</b>)")
+        if d.savings_aed and d.savings_pct:
+            lines.append(f"💸 التوفير الحقيقي: <b>{d.savings_pct:g}%</b> (بقيمة <b>AED {d.savings_aed:,.2f}</b>)")
     else:
         lines.append(f"💰 سعر أمازون الحالي: <b>AED {final_p:,.2f}</b>")
 
@@ -1481,12 +1489,12 @@ def format_mega_message(d: Deal, v: SkepticVerdict | None, cfg: Config, now: flo
             f"⚖️ مقارنة بالسوق ({esc(d.market_store)}): AED {d.market_price:,.2f} ← "
             f"<b>أمازون أرخص بـ AED {d.market_diff_aed:,.2f} (-{d.market_diff_pct:g}%)</b> ✅"
         )
-    elif v and v.real_market_est_aed > (final_p or 0):
+    elif v and v.real_market_est_aed > final_p:
         lines.append(f"🏷️ السعر السوقي الحقيقي التقديري: ~AED {v.real_market_est_aed:,.0f}")
 
     if d.last_price and d.price and d.price < d.last_price:
         ago = format_time_ago(d.last_price_ts, now)
-        lines.append(f"📊 مقارنة بآخر رصد ({ago}): كان AED {d.last_price:,.2f} ← <b>نزل {d.instant_drop_pct:g}%</b>")
+        lines.append(f"📊 مقارنة بآخر رصد ({ago}): كان AED {d.last_price:,.2f} ← <b>نزل {d.instant_drop_pct or 0:g}%</b>")
     if d.is_all_time_low:
         lines.append("🏆 <b>أقل سعر متسجل في قاعدتنا حتى الآن!</b>")
 
@@ -1557,7 +1565,9 @@ def run(cfg: Config, debug: bool = False) -> int:
     all_deals: list[Deal] = []
     candidates: list[Deal] = []
     snapshots: dict[str, dict] = {}
-    sent_keys: set[str] = set()
+    handled_keys: set[str] = set()
+    pre_drops: dict[str, int] = {}
+    post_drops: dict[str, int] = {}
     sent_plunge = 0
     blocked_enrich = False
 
@@ -1606,32 +1616,50 @@ def run(cfg: Config, debug: bool = False) -> int:
                         apply_snapshot_stats(d, snap, cfg)
                         store.record_price(d, sec_now)
 
-                        if not passes_strict_70_filter(d, cfg, post_enrich=False):
+                        r_pre = reject_reason_70(d, cfg, post_enrich=False)
+                        if r_pre:
+                            pre_drops[r_pre] = pre_drops.get(r_pre, 0) + 1
                             continue
                         if not should_review_70(prev, d, sec_now, cfg):
+                            pre_drops["db_locked"] = pre_drops.get("db_locked", 0) + 1
                             continue
 
                         if d.is_db_plunge and sent_plunge < cfg.max_alerts_per_run and not blocked_enrich:
                             st = enrich_deal(detail_page, d, snap, cfg)
                             if st == "blocked":
                                 blocked_enrich = True
-                            elif st == "ok" and d.is_db_plunge and passes_strict_70_filter(d, cfg, post_enrich=True):
+                            elif st == "ok" and d.is_db_plunge and not reject_reason_70(d, cfg, post_enrich=True):
                                 market_verifier.verify(d, time.time())
-                                if not d.market_rejected and tg.send(d, None, time.time()):
-                                    sent_plunge += 1
-                                    sent_keys.add(d.key)
-                                    log.info(f"INSTANT PLUNGE SENT -> {d.key} | AED {d.effective_price or d.price:,.2f} (was {d.last_price or 0:,.2f}) | {d.title[:60]}")
+                                fp_show = d.effective_price if d.effective_price is not None else (d.price or 0.0)
+                                if d.market_rejected:
+                                    log.info(
+                                        f"Market Shield KILLED plunge {d.key} "
+                                        f"(Amazon AED {fp_show:.2f} vs {d.market_store} AED {d.market_price or 0:.2f})"
+                                    )
+                                    handled_keys.add(d.key)
                                     if not cfg.dry_run:
-                                        store.mark_alerted(d.key, d.effective_price or d.price, time.time())
+                                        store.mark_reviewed(d.key, fp_show, time.time())
+                                        store.commit()
+                                    continue
+                                if tg.send(d, None, time.time()):
+                                    sent_plunge += 1
+                                    handled_keys.add(d.key)
+                                    log.info(
+                                        f"INSTANT PLUNGE SENT -> {d.key} | AED {fp_show:,.2f} "
+                                        f"(was {d.last_price or 0:,.2f}) | {d.title[:60]}"
+                                    )
+                                    if not cfg.dry_run:
+                                        store.mark_alerted(d.key, fp_show, time.time())
                                         store.commit()
                                     time.sleep(0.8)
                                     continue
                         candidates.append(d)
                     store.commit()
 
-                candidates = [d for d in candidates if d.key not in sent_keys]
+                candidates = [d for d in candidates if d.key not in handled_keys]
                 candidates.sort(key=mega_priority, reverse=True)
                 to_enrich = candidates[: cfg.max_enrich_items]
+                log.info(f"Pre-filter breakdown: {pre_drops}")
                 log.info(f"Full-Site 70%+ Scan complete -> total seen: {len(all_deals)} | strict 70%+ candidates: {len(candidates)} (enriching {len(to_enrich)})")
 
                 verified_pool: list[Deal] = []
@@ -1644,25 +1672,35 @@ def run(cfg: Config, debug: bool = False) -> int:
                         else:
                             store.record_price(d, time.time())
                         time.sleep(random.uniform(0.5, 0.95))
-                    if passes_strict_70_filter(d, cfg, post_enrich=True):
+                    r_post = reject_reason_70(d, cfg, post_enrich=True)
+                    if not r_post:
                         verified_pool.append(d)
+                    else:
+                        post_drops[r_post] = post_drops.get(r_post, 0) + 1
+                        log.info(
+                            f"  [ENRICH_DROP:{r_post}] {d.key} | AED {d.price or 0:,.2f} "
+                            f"(was {d.old_price or 0:,.2f}, disc={d.discount_pct or 0:g}%) | {d.title[:55]}"
+                        )
                 store.commit()
                 detail_page.close()
             finally:
                 browser.close()
 
         now = time.time()
+        if post_drops:
+            log.info(f"Post-enrich drop summary: {post_drops}")
         log.info(f"Post-enrichment genuine 70%+ candidates for Skeptic AI: {len(verified_pool)}")
         if not verified_pool:
             log.info(f"Done: {sent_plunge} instant plunges, 0 verified 70%+ steals sent.")
             return 0
 
-        approved_map = skeptic_ai_audit(ai_client, cfg, verified_pool)
+        approved_map, reviewed_ids = skeptic_ai_audit(ai_client, cfg, verified_pool)
         approved = sorted(
             ((d, approved_map[d.id]) for d in verified_pool if d.id in approved_map),
             key=lambda dv: (-dv[1].score, -(dv[0].savings_pct or 0), -(dv[0].savings_aed or 0)),
         )
-        log.info(f"Skeptic AI approved {len(approved)} / {len(verified_pool)} (min score {cfg.min_ai_score}/10)")
+        approved_keys = {d.key for d, _ in approved}
+        log.info(f"Skeptic AI approved {len(approved)} / {len(verified_pool)} (reviewed={len(reviewed_ids)}, min score {cfg.min_ai_score}/10)")
 
         sent_mega = 0
         rem_budget = max(0, cfg.max_alerts_per_run - sent_plunge)
@@ -1670,23 +1708,28 @@ def run(cfg: Config, debug: bool = False) -> int:
             if sent_mega >= rem_budget:
                 break
             market_verifier.verify(d, now)
+            fp_show = d.effective_price if d.effective_price is not None else (d.price or 0.0)
             if d.market_rejected:
-                log.info(f"Market Shield KILLED fake 70%+ deal {d.key} (Amazon AED {d.effective_price or d.price or 0:.2f} vs {d.market_store} AED {d.market_price or 0:.2f})")
+                log.info(
+                    f"Market Shield KILLED fake 70%+ deal {d.key} "
+                    f"(Amazon AED {fp_show:.2f} vs {d.market_store} AED {d.market_price or 0:.2f})"
+                )
                 if not cfg.dry_run:
-                    store.mark_reviewed(d.key, d.effective_price or d.price, now)
+                    store.mark_reviewed(d.key, fp_show, now)
                 continue
             if tg.send(d, v, now):
                 sent_mega += 1
-                sent_keys.add(d.key)
-                log.info(f"MEGA DEAL SENT -> {d.key} | {v.score}/10 | AED {d.effective_price or d.price:,.2f} | {d.title[:60]}")
+                handled_keys.add(d.key)
+                log.info(f"MEGA DEAL SENT -> {d.key} | {v.score}/10 | AED {fp_show:,.2f} | {d.title[:60]}")
                 if not cfg.dry_run:
-                    store.mark_alerted(d.key, d.effective_price or d.price, now)
+                    store.mark_alerted(d.key, fp_show, now)
                     store.commit()
             time.sleep(1.0)
 
+        # Only lock items that Gemini actually reviewed and did NOT defer due to alert cap
         if not cfg.dry_run:
             for d in verified_pool:
-                if d.key not in sent_keys:
+                if d.id in reviewed_ids and d.key not in handled_keys and (d.key not in approved_keys or d.market_rejected):
                     store.mark_reviewed(d.key, d.effective_price or d.price, now)
             store.commit()
 
