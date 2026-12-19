@@ -1,0 +1,42 @@
+name: Flights Deals Hunter
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # يشتغل كل 6 ساعات
+  workflow_dispatch:        # للتشغيل اليدوي أو عبر cron-job.org
+
+permissions:
+  contents: write           # ضروري للسماح بحفظ قاعدة البيانات في المستودع
+
+jobs:
+  track-flights:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run Flights Deals Hunter
+        env:
+          TRAVELPAYOUTS_TOKEN: ${{ secrets.TRAVELPAYOUTS_TOKEN }}
+          TRAVELPAYOUTS_MARKER: ${{ secrets.TRAVELPAYOUTS_MARKER }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FLIGHTS_DB_PATH: flights_deals.db
+        run: python flights_deals_hunter.py
+
+      - name: Commit updated SQLite database
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add flights_deals.db
+          git diff --staged --quiet || git commit -m "chore: update flights price history"
+          git push
