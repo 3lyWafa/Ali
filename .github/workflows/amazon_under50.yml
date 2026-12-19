@@ -1,0 +1,75 @@
+name: Amazon AE Under 50 Deals Hunter
+
+on:
+  schedule:
+    - cron: '18,48 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: amazon-under50-hunter
+  cancel-in-progress: false
+
+jobs:
+  hunt-under50:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install playwright requests
+          playwright install chromium
+
+      - name: Run Under-50 AED Hunter
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHAT_ID_UNDER50: ${{ secrets.TELEGRAM_CHAT_ID_UNDER50 }}
+          UNDER50_MAX_PRICE: ${{ vars.UNDER50_MAX_PRICE }}
+          UNDER50_MIN_PRICE: ${{ vars.UNDER50_MIN_PRICE }}
+          UNDER50_MIN_DISCOUNT: ${{ vars.UNDER50_MIN_DISCOUNT }}
+          UNDER50_MIN_RATING: ${{ vars.UNDER50_MIN_RATING }}
+          UNDER50_SKIP_JUNK: ${{ vars.UNDER50_SKIP_JUNK }}
+          UNDER50_MAX_PER_RUN: ${{ vars.UNDER50_MAX_PER_RUN }}
+          UNDER50_HOT_DISCOUNT: ${{ vars.UNDER50_HOT_DISCOUNT }}
+        run: python amazon_under50_hunter.py
+
+      - name: Save updated deals_under50.db
+        if: always()
+        run: |
+          if [ ! -f deals_under50.db ]; then
+            echo "deals_under50.db not found, skipping."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          cp deals_under50.db /tmp/deals_under50.db
+          for i in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            cp /tmp/deals_under50.db deals_under50.db
+            if [ -z "$(git status --porcelain deals_under50.db)" ]; then
+              echo "No changes in deals_under50.db"
+              exit 0
+            fi
+            git add -f deals_under50.db
+            git commit -m "Update deals_under50.db [skip ci]"
+            if git push origin HEAD:main; then
+              echo "Saved deals_under50.db successfully."
+              exit 0
+            fi
+            echo "Push conflict (attempt $i), retrying..."
+            sleep $((i * 2))
+          done
+          exit 1
