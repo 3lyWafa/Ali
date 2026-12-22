@@ -21,10 +21,14 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      - name: Install system deps for Xvfb & GUI click
         run: |
-          pip install requests playwright
-          playwright install chromium
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth python3-tk scrot
+
+      - name: Install Python dependencies
+        run: |
+          pip install requests seleniumbase pyautogui
 
       - name: Run DeserTracker Hunter
         env:
