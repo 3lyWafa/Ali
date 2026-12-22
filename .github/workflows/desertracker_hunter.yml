@@ -28,11 +28,11 @@ jobs:
 
       - name: Run DeserTracker Hunter
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           NOTIFY_ON_PRICE_INCREASE: "true"
           SEED_ON_FIRST_RUN: "false"
-          MAX_SCROLLS: "12"
+          MAX_SCROLLS: "15"
           DEBUG_MODE: "true"
         run: python desertracker_hunter.py
 
