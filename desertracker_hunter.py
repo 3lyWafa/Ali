@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-DeserTracker UAE Deals Hunter
-=============================
-Monitors https://www.desertracker.com/ and sends every new deal to Telegram.
-Tracks deals in SQLite (`desertracker_deals.db`) so no product is sent more
-than once unless its price changes.
+DeserTracker UAE Deals Hunter (Cloudflare Bypass Edition)
+=========================================================
+Monitors https://www.desertracker.com/ using SeleniumBase UC Mode
+to bypass Cloudflare security checks, tracks deals in SQLite
+(`desertracker_deals.db`), and sends Telegram alerts for new deals
+or price changes only.
 
 Usage:
     python desertracker_hunter.py
@@ -27,8 +28,7 @@ from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
 
 import requests
-from playwright.sync_api import TimeoutError as PWTimeout
-from playwright.sync_api import sync_playwright
+from seleniumbase import SB
 
 log = logging.getLogger("desertracker-hunter")
 
@@ -44,12 +44,10 @@ class Config:
     telegram_chat_id: str
     target_url: str = BASE_URL
     db_path: str = "desertracker_deals.db"
-    notify_on_price_increase: bool = True   # True = أي تغيير في السعر (هبوط أو ارتفاع)
-    seed_on_first_run: bool = False         # True = حفظ العروض الحالية بصمت في أول تشغيل فقط
+    notify_on_price_increase: bool = True
+    seed_on_first_run: bool = False
     max_scrolls: int = 15
     page_retries: int = 2
-    headless: bool = True
-    user_agent: str = ""
     dry_run: bool = False
     debug: bool = False
 
@@ -104,8 +102,6 @@ class Config:
             seed_on_first_run=flag("SEED_ON_FIRST_RUN", False),
             max_scrolls=num("MAX_SCROLLS", 15, int),
             page_retries=num("PAGE_RETRIES", 2, int),
-            headless=os.environ.get("HEADLESS", "1").lower() not in ("0", "false", "no"),
-            user_agent=os.environ.get("USER_AGENT", "").strip(),
             dry_run=dry,
             debug=dbg,
         )
@@ -225,7 +221,7 @@ class Store:
 
 
 # --------------------------------------------------------------------------- #
-# Parsing & Scraping Helpers
+# Parsing & Scraping via SeleniumBase UC Mode
 # --------------------------------------------------------------------------- #
 def parse_price(val: str | float | int | None) -> float | None:
     if val is None or val == "":
@@ -250,192 +246,186 @@ def make_product_key(url: str, store: str, title: str) -> str:
     return hashlib.sha256(base.encode("utf-8")).hexdigest()[:20]
 
 
-def default_ua(ver: str) -> str:
+JS_EXTRACT_DEALS = r"""
+const results = [];
+const seen = new Set();
+
+// نعكس الترتيب لقراءة الكروت الداخلية قبل الحاويات الكبيرة
+const candidates = Array.from(
+    document.querySelectorAll('a, article, div[class*="card"], div[class*="deal"], li, div')
+).reverse();
+
+for (const el of candidates) {
+    const text = (el.innerText || '').trim();
+    if (!text || text.length < 20 || text.length > 650) continue;
+
+    if (/cashback|copy the code|exclusive discount/i.test(text)) continue;
+
+    const priceMatch = text.match(/([\d,]+(?:\.\d{1,2})?)\s*AED/i);
+    if (!priceMatch) continue;
+
+    const imgs = el.querySelectorAll('img');
+    if (imgs.length === 0 || imgs.length > 2) continue;
+
+    const allPrices = text.match(/[\d,]+(?:\.\d{1,2})?\s*AED/gi) || [];
+    if (allPrices.length > 2) continue;
+
+    const lines = text
+        .split('\n')
+        .map(l => l.trim())
+        .filter(Boolean);
+
+    const priceLineIdx = lines.findIndex(l => /[\d,]+(?:\.\d{1,2})?\s*AED/i.test(l));
+    if (priceLineIdx === -1) continue;
+
+    const headerLines = lines.slice(0, priceLineIdx).filter(
+        l => !/^(all deals|90-day lows|like new|filters|biggest drop)$/i.test(l)
+    );
+    if (headerLines.length === 0) continue;
+
+    let store = '';
+    let title = '';
+    if (headerLines.length === 1) {
+        title = headerLines[0];
+    } else {
+        store = headerLines[0];
+        title = headerLines.slice(1).join(' ');
+    }
+
+    if (!title || title.length < 4) continue;
+
+    const lowMatch = text.match(/Low\s*([\d,]+(?:\.\d{1,2})?)/i);
+    const highMatch = text.match(/High\s*([\d,]+(?:\.\d{1,2})?)/i);
+    const badgeLine = lines.find(
+        l => /lowest|drop|off|save|deal/i.test(l) && !/AED/i.test(l)
+    ) || '';
+
+    const anchor = el.tagName.toLowerCase() === 'a'
+        ? el
+        : (el.querySelector('a[href]') || el.closest('a[href]'));
+    const href = anchor ? anchor.getAttribute('href') : '';
+    const img = imgs[0];
+    const imgSrc = img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || '';
+
+    const dedupeKey = `${title.toLowerCase()}|${priceMatch[1]}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    results.push({
+        store,
+        title,
+        price_str: priceMatch[1],
+        low_str: lowMatch ? lowMatch[1] : null,
+        high_str: highMatch ? highMatch[1] : null,
+        badge: badgeLine,
+        href,
+        img_src: imgSrc
+    });
+}
+
+return results;
+"""
+
+JS_CLICK_LOAD_MORE = r"""
+const btns = Array.from(document.querySelectorAll('button, a[role="button"]'));
+const target = btns.find(b => {
+    const txt = (b.innerText || '').trim();
+    return /^(load more|show more|view more)$/i.test(txt) && b.offsetParent !== null;
+});
+if (target) {
+    target.click();
+    return true;
+}
+return false;
+"""
+
+
+def is_cloudflare_page(title: str, body: str) -> bool:
+    t = (title or "").lower()
+    b = (body or "").lower()
     return (
-        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        f"AppleWebKit/537.36 (KHTML, like Gecko) "
-        f"Chrome/{ver.split('.')[0]}.0.0.0 Safari/537.36"
+        "just a moment" in t
+        or "attention required" in t
+        or "performing security verification" in b
+        or "verify you are human" in b
+        or "cloudflare" in b and "ray id" in b
     )
 
 
-JS_EXTRACT_DEALS = r"""
-() => {
-    const results = [];
-    const seen = new Set();
-
-    const candidates = Array.from(
-        document.querySelectorAll('a, article, div[class*="card"], div[class*="deal"], li, div')
-    );
-
-    for (const el of candidates) {
-        const text = (el.innerText || '').trim();
-        if (!text || text.length < 20 || text.length > 650) continue;
-
-        // استبعاد بانرات الكوبونات (مثل بانر كاش باك نون)
-        if (/cashback|copy the code|exclusive discount/i.test(text)) continue;
-
-        const priceMatch = text.match(/([\d,]+(?:\.\d{1,2})?)\s*AED/i);
-        if (!priceMatch) continue;
-
-        const img = el.querySelector('img');
-        if (!img) continue;
-
-        const allPrices = text.match(/[\d,]+(?:\.\d{1,2})?\s*AED/gi) || [];
-        if (allPrices.length > 2) continue;
-
-        const lines = text
-            .split('\n')
-            .map(l => l.trim())
-            .filter(Boolean);
-
-        const priceLineIdx = lines.findIndex(l => /[\d,]+(?:\.\d{1,2})?\s*AED/i.test(l));
-        if (priceLineIdx === -1) continue;
-
-        const headerLines = lines.slice(0, priceLineIdx).filter(
-            l => !/^(all deals|90-day lows|like new|filters|biggest drop)$/i.test(l)
-        );
-        if (headerLines.length === 0) continue;
-
-        let store = '';
-        let title = '';
-        if (headerLines.length === 1) {
-            title = headerLines[0];
-        } else {
-            store = headerLines[0];
-            title = headerLines.slice(1).join(' ');
-        }
-
-        if (!title || title.length < 4) continue;
-
-        const lowMatch = text.match(/Low\s*([\d,]+(?:\.\d{1,2})?)/i);
-        const highMatch = text.match(/High\s*([\d,]+(?:\.\d{1,2})?)/i);
-        const badgeLine = lines.find(
-            l => /lowest|drop|off|save|deal/i.test(l) && !/AED/i.test(l)
-        ) || '';
-
-        const anchor = el.tagName.toLowerCase() === 'a'
-            ? el
-            : (el.querySelector('a[href]') || el.closest('a[href]'));
-        const href = anchor ? anchor.getAttribute('href') : '';
-        const imgSrc = img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || '';
-
-        const dedupeKey = `${title.toLowerCase()}|${priceMatch[1]}`;
-        if (seen.has(dedupeKey)) continue;
-        seen.add(dedupeKey);
-
-        results.push({
-            store,
-            title,
-            price_str: priceMatch[1],
-            low_str: lowMatch ? lowMatch[1] : null,
-            high_str: highMatch ? highMatch[1] : null,
-            badge: badgeLine,
-            href,
-            img_src: imgSrc
-        });
-    }
-
-    return results;
-}
-"""
+def has_deals_loaded(sb) -> bool:
+    try:
+        return bool(
+            sb.execute_script(
+                "return Boolean(document.body && /\\d[\\d.,]*\\s*AED/i.test(document.body.innerText || ''));"
+            )
+        )
+    except Exception:
+        return False
 
 
 def scrape_desertracker(cfg: Config) -> list[Deal]:
     raw_items: list[dict] = []
-    api_urls_found: list[str] = []
+    use_xvfb = sys.platform.startswith("linux")
 
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=cfg.headless,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-            ],
-        )
-        try:
-            context = browser.new_context(
-                user_agent=cfg.user_agent or default_ua(browser.version),
-                viewport={"width": 1366, "height": 900},
-                locale="en-AE",
-                timezone_id="Asia/Dubai",
-            )
-            context.route(
-                "**/*",
-                lambda r: r.abort() if r.request.resource_type in ("font", "media") else r.continue_(),
-            )
-            page = context.new_page()
-            page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+    with SB(uc=True, test=True, xvfb=use_xvfb, headless=False) as sb:
+        for attempt in range(1, cfg.page_retries + 1):
+            try:
+                log.info(f"Scanning {cfg.target_url} with UC Mode (attempt {attempt}, xvfb={use_xvfb})")
+                sb.uc_open_with_reconnect(cfg.target_url, reconnect_time=6)
+                sb.sleep(3)
 
-            if cfg.debug:
-                def on_response(resp):
-                    ct = resp.headers.get("content-type", "")
-                    if "application/json" in ct or "/api/" in resp.url:
-                        api_urls_found.append(f"[{resp.status}] {resp.url}")
-                page.on("response", on_response)
-
-            for attempt in range(1, cfg.page_retries + 1):
-                try:
-                    log.info(f"Scanning {cfg.target_url} (attempt {attempt})")
-                    resp = page.goto(cfg.target_url, timeout=45_000, wait_until="domcontentloaded")
-                    status_code = resp.status if resp else "N/A"
-                    log.info(f"HTTP Status: {status_code} | URL: {page.url}")
-
-                    try:
-                        page.wait_for_function(
-                            "() => document.body && /\\d+\\s*AED/i.test(document.body.innerText)",
-                            timeout=30_000,
-                        )
-                    except PWTimeout:
-                        log.warning("AED prices did not appear within 30s.")
-
-                    page.wait_for_timeout(1500)
-
-                    # التمرير التدريجي لتحميل كل العروض
-                    last_height = 0
-                    for _ in range(cfg.max_scrolls):
-                        load_more = page.locator(
-                            "button:has-text('Load more'), button:has-text('Show more'), button:has-text('View more')"
-                        )
-                        if load_more.count() > 0 and load_more.first.is_visible():
-                            try:
-                                load_more.first.click(timeout=2500)
-                                page.wait_for_timeout(1500)
-                            except Exception:
-                                pass
-
-                        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                        page.wait_for_timeout(random.randint(1000, 1500))
-                        new_height = page.evaluate("document.body.scrollHeight")
-                        if new_height == last_height:
-                            break
-                        last_height = new_height
-
-                    raw_items = page.evaluate(JS_EXTRACT_DEALS)
-                    if raw_items:
+                # انتظار تخطي Cloudflare أو الضغط التلقائي على مربع التحقق
+                for wait_round in range(6):
+                    if has_deals_loaded(sb):
+                        log.info("Deals loaded successfully (AED prices detected).")
                         break
-                    log.warning("0 items extracted on this attempt.")
-                except Exception as e:
-                    log.warning(f"Attempt {attempt} failed: {e}")
-                    if attempt < cfg.page_retries:
-                        time.sleep(random.uniform(2, 4))
 
-            if cfg.debug and not raw_items:
-                log.info(f"DEBUG Page Title: {page.title()}")
-                preview = page.evaluate("() => (document.body?.innerText || '').slice(0, 600)")
-                log.info(f"DEBUG Body Preview:\n{preview}")
-                try:
-                    os.makedirs("debug", exist_ok=True)
-                    page.screenshot(path=f"debug/desertracker_{int(time.time())}.png")
-                except Exception:
-                    pass
-        finally:
-            browser.close()
+                    title = sb.get_title() or ""
+                    body = sb.execute_script("return (document.body?.innerText || '').slice(0, 500);") or ""
+                    if is_cloudflare_page(title, body):
+                        log.info(f"Cloudflare challenge detected (round {wait_round + 1}/6); attempting bypass...")
+                        try:
+                            sb.uc_gui_click_captcha()
+                        except Exception as ce:
+                            log.warning(f"uc_gui_click_captcha note: {ce}")
+                        sb.sleep(5)
+                    else:
+                        sb.sleep(3)
 
-    if cfg.debug and api_urls_found:
-        log.info("Detected JSON/API endpoints:")
-        for u in sorted(set(api_urls_found)):
-            log.info(f"  -> {u}")
+                if not has_deals_loaded(sb):
+                    title = sb.get_title() or ""
+                    body = sb.execute_script("return (document.body?.innerText || '').slice(0, 400);") or ""
+                    log.warning(f"Deals did not load on attempt {attempt} | Title: {title!r}")
+                    if cfg.debug:
+                        log.info(f"DEBUG URL: {sb.get_current_url()}")
+                        log.info(f"DEBUG Body Preview:\n{body}")
+                    continue
+
+                # التمرير التدريجي لتحميل كل العروض
+                last_height = 0
+                for _ in range(cfg.max_scrolls):
+                    try:
+                        clicked = sb.execute_script(JS_CLICK_LOAD_MORE)
+                        if clicked:
+                            sb.sleep(2)
+                    except Exception:
+                        pass
+
+                    sb.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                    sb.sleep(random.uniform(1.2, 1.8))
+                    new_height = sb.execute_script("return document.body.scrollHeight;") or 0
+                    if new_height == last_height:
+                        break
+                    last_height = new_height
+
+                raw_items = sb.execute_script(JS_EXTRACT_DEALS) or []
+                if raw_items:
+                    break
+                log.warning("0 items extracted on this attempt.")
+            except Exception as e:
+                log.warning(f"Attempt {attempt} failed: {e}")
+                if attempt < cfg.page_retries:
+                    time.sleep(random.uniform(3, 5))
 
     deals: list[Deal] = []
     seen_keys: set[str] = set()
@@ -475,7 +465,7 @@ def scrape_desertracker(cfg: Config) -> list[Deal]:
 
 
 # --------------------------------------------------------------------------- #
-# Telegram Formatting & Sender (Matched to Amazon Hunter)
+# Telegram Formatting & Sender
 # --------------------------------------------------------------------------- #
 def format_deal_message(d: Deal, status: str, old_price: float | None = None) -> str:
     esc = html.escape
@@ -600,7 +590,6 @@ def run(cfg: Config) -> int:
             prev = store.get(d.key)
             store.record_seen(d, now)
 
-            # 1) منتج جديد أو لم يُرسَل من قبل
             if prev is None or prev["last_alert_price"] is None:
                 if first_run_seed:
                     store.mark_alerted(d.key, d.price, now)
@@ -616,7 +605,6 @@ def run(cfg: Config) -> int:
                     failed_send += 1
                 continue
 
-            # 2) منتج أُرسل من قبل: لا يُرسل إلا إذا تغيّر سعره عن آخر سعر تم إرساله
             last_alert_price = float(prev["last_alert_price"])
             if abs(d.price - last_alert_price) >= 0.01:
                 should_notify = (d.price < last_alert_price) or cfg.notify_on_price_increase
@@ -629,7 +617,6 @@ def run(cfg: Config) -> int:
                     else:
                         failed_send += 1
                 else:
-                    # السعر ارتفع و NOTIFY_ON_PRICE_INCREASE=false -> نحدّث السعر المرجعي بصمت
                     store.mark_alerted(d.key, d.price, now)
                     store.commit()
             else:
@@ -649,7 +636,7 @@ def run(cfg: Config) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="DeserTracker UAE Deals Hunter")
     ap.add_argument("--dry-run", action="store_true", help="print messages without sending or writing DB")
-    ap.add_argument("--debug", action="store_true", help="log detected API endpoints and save screenshot on empty scrape")
+    ap.add_argument("--debug", action="store_true", help="log extra debug details if blocked")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     return run(Config.from_env(dry_run=args.dry_run, debug=args.debug))
