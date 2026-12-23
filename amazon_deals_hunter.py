@@ -2,27 +2,19 @@
 """
 Amazon.ae Full-Tree Smart Deal Hunter — All 22 Departments + Dynamic Sub-Node Tree + Zero-Delay Dual Radar
 ==========================================================================================================
-Pipeline:
-1. Dynamic Sub-Category Tree Discovery (stored in SQLite `category_nodes`):
-   - Crawls /gp/site-directory once every TREE_REFRESH_DAYS (7d) to seed Amazon.ae's Browse Node tree.
-   - Opportunistically harvests deeper sub-category Node IDs from sidebar refinements on every /s? page (0 extra loads).
-   - Rotates through discovered sub-nodes across 3 price/sort bands to bypass Amazon's 7-page search limit.
-2. Full Marketplace Coverage (Rolling Stratified Architecture — zero timeouts, zero monotony):
-   - Always-On Core Hubs (4): Outlet, Coupons, Today's Deals, Warehouse (>80 AED).
-   - Rotating Special Storefronts (2/run): Amazon Bazaar, Amazon Renewed, Subscribe & Save, Warehouse Hub,
-     Kindle & Devices, Global Store (all key depts), Sitewide Best Sellers / New Releases / Movers / Most Wished For.
-   - All 22 Official Search Indexes grouped into 7 Stratified Tracks (1 target from EACH track every run).
-   - Dynamic Sub-Category Slice (SUBNODES_PER_RUN=3 diverse sub-nodes from `category_nodes` every run).
-3. TRUE ZERO-DELAY DUAL RADAR:
-   - Verifies Price Glitch (🚨🚨) & Big-Savings (💥💰⚡) hits immediately after EACH section/sub-node on /dp/ASIN
-     and dispatches to Telegram ON THE SPOT before moving to the next section.
-4. Personal Watchlist tracker + Price Snapshots + Variant/Size Arbitrage + Strict Bank Promo Separation +
-   Hybrid UAE Market Verifier (Noon/Carrefour local DBs + Live Search Grounding) + Fair-Share AI Trader Review.
+Includes FIX(1)-FIX(13) PLUS:
+- FIX(14): Same-line `[ \t]*` price regex + `.p13n-sc-price` selector for Best Sellers (stops review counts
+           like 15,381 or 18,859 from ever being recorded as AED prices).
+- FIX(15): Comma-decimal parsing in `parse_price()` (e.g. "25,00" -> 25.00, "132,53" -> 132.53).
+- FIX(16): DB Outlier Guard (`MAX_PLUNGE_RATIO=5.5`) + review-count collision check + `--clean-outliers` CLI.
+- FIX(17): `MARKET_CHECK_ENABLED` defaults to False (avoids 429 quota spam) + `GEMINI_FALLBACK_MODELS` &
+           3-attempt exponential backoff for 503 resilience + clean `parse_watch_card()` price filtering.
 
 Usage:
     python amazon_deals_hunter.py
     python amazon_deals_hunter.py --dry-run
     python amazon_deals_hunter.py --debug
+    python amazon_deals_hunter.py --clean-outliers
 """
 from __future__ import annotations
 
@@ -66,7 +58,8 @@ class Config:
     telegram_chat_id: str
     watchlist_url: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
-    market_check_enabled: bool = True
+    fallback_models: tuple[str, ...] = ()
+    market_check_enabled: bool = False       # FIX(17): off by default to avoid 429 Search Grounding quota errors
     market_check_model: str = ""
     max_market_checks: int = 16
     market_cache_hours: int = 24
@@ -83,6 +76,7 @@ class Config:
     savings_radar_drop_pct: float = 35.0
     savings_radar_min_drop_pct: float = 25.0
     savings_radar_min_aed: float = 500.0
+    max_plunge_ratio: float = 5.5            # FIX(16): ignore corrupted DB history rows > 5.5x current price
     max_glitch_alerts: int = 8
     max_value_gems: int = 60
     max_per_category_hot: int = 2
@@ -108,7 +102,7 @@ class Config:
     max_coupons_items: int = 180
     max_outlet_items: int = 180
     max_ai_items: int = 220
-    ai_batch_size: int = 40
+    ai_batch_size: int = 25
     max_alerts_per_run: int = 12
     max_digest_items: int = 25
     page_retries: int = 2
@@ -142,6 +136,9 @@ class Config:
                 return default
             return raw.strip().lower() in ("1", "true", "yes", "on")
 
+        raw_fb = os.environ.get("GEMINI_FALLBACK_MODELS") or os.environ.get("MEGA_FALLBACK_MODELS") or ""
+        fb_models = tuple(m.strip() for m in raw_fb.split(",") if m.strip())
+
         dry = dry_run or flag("DRY_RUN", False)
         return cls(
             gemini_api_key=req("GEMINI_API_KEY"),
@@ -149,7 +146,8 @@ class Config:
             telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "") if dry else req("TELEGRAM_CHAT_ID"),
             watchlist_url=os.environ.get("WATCHLIST_URL", "").strip(),
             gemini_model=os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite",
-            market_check_enabled=flag("MARKET_CHECK_ENABLED", True),
+            fallback_models=fb_models,
+            market_check_enabled=flag("MARKET_CHECK_ENABLED", False),
             market_check_model=os.environ.get("MARKET_CHECK_MODEL", "").strip(),
             max_market_checks=num("MAX_MARKET_CHECKS", 16, int),
             market_cache_hours=num("MARKET_CACHE_HOURS", 24, int),
@@ -166,6 +164,7 @@ class Config:
             savings_radar_drop_pct=num("SAVINGS_RADAR_DROP_PCT", 35.0),
             savings_radar_min_drop_pct=num("SAVINGS_RADAR_MIN_DROP_PCT", 25.0),
             savings_radar_min_aed=num("SAVINGS_RADAR_MIN_AED", 500.0),
+            max_plunge_ratio=num("MAX_PLUNGE_RATIO", 5.5),
             max_glitch_alerts=num("MAX_GLITCH_ALERTS", 8, int),
             max_value_gems=num("MAX_VALUE_GEMS", 60, int),
             max_per_category_hot=num("MAX_PER_CATEGORY_HOT", 2, int),
@@ -190,7 +189,7 @@ class Config:
             max_coupons_items=num("MAX_COUPONS_ITEMS", 180, int),
             max_outlet_items=num("MAX_OUTLET_ITEMS", 180, int),
             max_ai_items=num("MAX_AI_ITEMS", 220, int),
-            ai_batch_size=num("AI_BATCH_SIZE", 40, int),
+            ai_batch_size=num("AI_BATCH_SIZE", 25, int),
             max_alerts_per_run=num("MAX_ALERTS_PER_RUN", 12, int),
             max_digest_items=num("MAX_DIGEST_ITEMS", 25, int),
             page_retries=num("PAGE_RETRIES", 2, int),
@@ -377,7 +376,6 @@ def build_targets(cfg: Config, store: "Store") -> list[Target]:
         Target("عروض اليوم (Today's Deals)", f"{BASE_URL}/deals", "deals", "coupons_deals", max_pages=1),
     ]
 
-    # 1. Rotating Special Storefronts (Bazaar, Renewed, S&S, Global Store, Kindle, Charts)
     hubs_pool = build_special_hubs_pool(cp)
     hub_n = max(0, min(cfg.special_hubs_per_run, len(hubs_pool)))
     if hub_n > 0:
@@ -387,11 +385,9 @@ def build_targets(cfg: Config, store: "Store") -> list[Target]:
             h_cur = 0
         hub_slice = [hubs_pool[(h_cur + i) % len(hubs_pool)] for i in range(hub_n)]
         targets.extend(hub_slice)
-        if not cfg.dry_run:
-            store.meta_set("special_hub_cursor", (h_cur + hub_n) % len(hubs_pool))
+        store.meta_set("special_hub_cursor", (h_cur + hub_n) % len(hubs_pool))
         log.info("Special hubs slice (%d): %s", hub_n, " | ".join(t.name for t in hub_slice))
 
-    # 2. All 22 Official Departments — 7 Stratified Tracks (1 from EACH track every run)
     picked_depts: list[str] = []
     for track_id, pool in build_all_22_dept_tracks(cp):
         if not pool:
@@ -404,11 +400,9 @@ def build_targets(cfg: Config, store: "Store") -> list[Target]:
         chosen = pool[cursor]
         targets.append(chosen)
         picked_depts.append(chosen.name)
-        if not cfg.dry_run:
-            store.meta_set(meta_key, (cursor + 1) % len(pool))
+        store.meta_set(meta_key, (cursor + 1) % len(pool))
     log.info("22-Dept stratified slice (%d tracks): %s", len(picked_depts), " | ".join(picked_depts))
 
-    # 3. Dynamic Sub-Category Tree Nodes (from `category_nodes` table)
     if cfg.tree_discovery_enabled and cfg.subnodes_per_run > 0:
         sub_rows = store.pick_next_subnodes(cfg.subnodes_per_run)
         if sub_rows:
@@ -468,8 +462,8 @@ class Deal:
     has_variant_spread: bool = False
     variant_max_price: float | None = None
     cheapest_variant: str = ""
-    variant_price: float | None = None     # price of the cheapest variant (may differ from d.price)
-    variant_url: str = ""                  # direct link to the cheapest variant, if it has its own ASIN
+    variant_price: float | None = None
+    variant_url: str = ""
     variant_sibling_price: float | None = None
     variant_drop_pct: float | None = None
     market_store: str = ""
@@ -509,7 +503,7 @@ class WatchItem:
     price: float | None
     old_price: float | None = None
     image: str = ""
-    in_stock: bool | None = None   # None = could not tell (price not parsed and no "unavailable" marker)
+    in_stock: bool | None = None
 
 
 class Verdict(BaseModel):
@@ -528,21 +522,22 @@ class ScrapeError(Exception):
 # --------------------------------------------------------------------------- #
 ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)")
 ASIN_ONLY_RE = re.compile(r"[A-Z0-9]{10}")
-# FIX: only accept "n:" when it is the browse-node facet itself (after = , & |), not the tail of "...-bin:".
 _NODE_ID_RE = re.compile(r"(?:[?&]node=|(?:^|[=,&|])n(?:%3A|:))(\d{7,13})\b", re.I)
-# FIX: Best Sellers / Movers / New Releases sidebar links carry the node in the path.
 _ZG_NODE_RE = re.compile(r"/gp/(?:bestsellers|movers-and-shakers|new-releases|most-wished-for)/[^/?#]+/(\d{7,13})(?:[/?#]|$)")
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 _NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+# FIX(14): use `[ \t]*` (same-line spaces ONLY), never `\s*` across newlines!
+# Prevents review counts like "15,381\nAED 30.58" from being parsed as "AED 15,381.00".
 _TEXT_PRICE_RE = re.compile(
-    r"(?:AED|Dhs?\.?|د\.إ\.?|درهم)\s*(?P<a>\d[\d,]*(?:\.\d+)?)"
-    r"|(?P<b>\d[\d,]*(?:\.\d+)?)\s*(?:AED|Dhs?\b|درهم)",
+    r"(?:AED|Dhs?\.?|د\.إ\.?|درهم)[ \t]*(?P<a>\d[\d,]*(?:\.\d+)?)"
+    r"|(?P<b>\d[\d,]*(?:\.\d+)?)[ \t]*(?:AED|Dhs?\b|درهم)",
     re.I,
 )
-# Lines in a card that carry coupon/savings/instalment amounts, not the product price.
 _PRICE_NOISE_LINE_RE = re.compile(
     r"save|coupon|voucher|\boff\b|cash\s*back|/\s*mo\b|per\s+month|monthly|bank|"
-    r"وفر|توفير|خصم|قسيمة|كوبون|بنك|شهري|قسط|أقساط",
+    r"out\s+of\s+5|stars?|ratings?|reviews?|"
+    r"وفر|توفير|خصم|قسيمة|كوبون|بنك|شهري|قسط|أقساط|من\s*أصل\s*5|نجوم|تقييم",
     re.I,
 )
 _BADGE_RE = re.compile(
@@ -552,7 +547,6 @@ _BADGE_RE = re.compile(
     re.I,
 )
 
-# Skip non-deal service/account/navigation links during automatic Site Directory & sidebar tree harvesting
 _SKIP_NODE_TEXT_RE = re.compile(
     r"\b(?:gift\s*card|prime\s*(?:video|music|gaming|membership)|home\s*services|amazon\s*(?:now|fresh|business|pay|pharmacy)|"
     r"audible|kindle\s*unlimited|help|customer\s*service|sell\s*on\s*amazon|your\s*account|sign\s*in|deals\s*store|"
@@ -560,7 +554,7 @@ _SKIP_NODE_TEXT_RE = re.compile(
     r"(?:بطاقات\s*الهدايا|خدمات\s*أمازون|أمازون\s*(?:ناو|فريش|برايم)|المساعدة|حسابك|تسجيل\s*الدخول|كل\s*الأقسام|عرض\s*المزيد)",
     re.I,
 )
-_SKIP_NODE_IDS = frozenset({"17752588031"})  # Gift Cards node
+_SKIP_NODE_IDS = frozenset({"17752588031"})
 
 _NODE_CAT_MAP: list[tuple[re.Pattern, str]] = [
     (re.compile(r"computer|laptop|tablet|monitor|ssd|ram|network|router|printer|software|mobile|phone|electron|camera|headphone|audio|smart\s*watch|kindle|كمبيوتر|لابتوب|إلكترون|هاتف|موبايل|سماعات|كاميرا", re.I), "tech"),
@@ -585,8 +579,6 @@ _INSTALLMENT_OR_NOISE_PROMO_RE = re.compile(
     re.I,
 )
 
-# FIX(12): ambiguous dictionary words (nothing, boss, finish, comfort, giant, sage, hills, 3m, mango) now need
-# product context; the Arabic list is wrapped in letter boundaries so "ديل" no longer matches inside "موديل".
 _TOP_BRANDS_RE = re.compile(
     r"\b(?:"
     r"apple|iphone|ipad|airpods|macbook|samsung|galaxy|sony|playstation|nintendo|xbox|lg|tcl|hisense|xiaomi|huawei|honor|oneplus|google\s*pixel|nothing\s*(?:phone|ear)|kindle|"
@@ -615,7 +607,6 @@ _JUNK_GEM_RE = re.compile(
     re.I,
 )
 
-# FIX(11): "بطاقة" alone (e.g. "بطاقة ذاكرة" = memory card) is no longer treated as a bank promo.
 _BANK_PROMO_RE = re.compile(
     r"\b(?:bank|amazon\s*card|credit\s*card|debit\s*card|cardholder|mastercard|visa|amex|american\s*express|"
     r"ila\s*(?:bank|mastercard|card)?|adcb|enbd|emirates\s*nbd|emirates\s*islamic|eib|fab|first\s*abu\s*dhabi|mashreq|dib|"
@@ -695,8 +686,6 @@ _MULTI_BUY_RE = re.compile(
     r"\b(?:on\s+[2-9]|buy\s+[2-9]|when\s+you\s+buy\s+[2-9]|subscribe)\b|عند\s+شراء\s+[2-9٢-٩]|اشتراك",
     re.I,
 )
-# FIX(3): a title that merely STARTS with a number ("65 inch TV", "2 Pack ...", "100% Cotton") is no longer noise.
-# Bare number/price lines are caught by the separate full-line alternative at the end.
 _NOISE_TITLE_RE = re.compile(
     r"^\s*(?:"
     r"deal\s*price|list\s*price|typical\s*price|was\s*:|rrp\s*:|price\s*:|"
@@ -912,8 +901,9 @@ def detect_seller_from_card(text: str, target_kind: str) -> tuple[str, bool | No
     return "", None
 
 
-def parse_price(s: str | None) -> float | None:
-    if not s:
+def parse_price(s: str | float | int | None) -> float | None:
+    """FIX(15): Handles comma-as-decimal (e.g. '25,00' -> 25.0, '132,53' -> 132.53) without breaking '1,299'."""
+    if s is None or s == "":
         return None
     if isinstance(s, (int, float)):
         return float(s) if s > 0 else None
@@ -921,8 +911,17 @@ def parse_price(s: str | None) -> float | None:
     m = _NUM_RE.search(cleaned)
     if not m:
         return None
+    raw_num = m.group()
+    if "," in raw_num and "." not in raw_num:
+        parts = raw_num.split(",")
+        if len(parts) >= 2 and 1 <= len(parts[-1]) <= 2:
+            raw_num = "".join(parts[:-1]) + "." + parts[-1]
+        else:
+            raw_num = raw_num.replace(",", "")
+    else:
+        raw_num = raw_num.replace(",", "")
     try:
-        value = float(m.group().replace(",", ""))
+        value = float(raw_num)
     except ValueError:
         return None
     return value if value > 0 else None
@@ -931,15 +930,8 @@ def parse_price(s: str | None) -> float | None:
 def parse_rating(s: str | None) -> float | None:
     if not s:
         return None
-    cleaned = _CTRL_RE.sub(" ", s).translate(_AR_DIGITS)
-    m = _NUM_RE.search(cleaned)
-    if not m:
-        return None
-    try:
-        val = float(m.group().replace(",", ""))
-        return val if 0 < val <= 5.0 else None
-    except ValueError:
-        return None
+    val = parse_price(s)
+    return val if (val is not None and 0 < val <= 5.0) else None
 
 
 def parse_int(s: str | None) -> int | None:
@@ -1103,15 +1095,24 @@ def recompute_savings(d: Deal) -> None:
         d.bank_cap_aed = b_cap
 
 
-def apply_snapshot_stats(d: Deal, snap: dict, cfg: Config) -> None:
-    d.last_price = snap["last_price"]
-    d.last_price_ts = snap["last_ts"]
-    d.prev_diff_price = snap["prev_diff_price"]
-    d.prev_diff_ts = snap["prev_diff_ts"]
-    d.db_samples = snap["samples_yr"]
-    d.year_min = snap["min_yr"]
-    d.year_max = snap["max_yr"]
+def _looks_like_review_count(price_val: float, reviews_count: int | None) -> bool:
+    if not reviews_count or reviews_count < 100:
+        return False
+    tol = max(25.0, reviews_count * 0.015)
+    return abs(price_val - float(reviews_count)) <= tol
 
+
+def apply_snapshot_stats(d: Deal, snap: dict, cfg: Config, now: float | None = None) -> None:
+    """FIX(16): Filters out corrupted historical spikes (> MAX_PLUNGE_RATIO * current price) and
+    old review-count-polluted prices before calculating drop percentages or medians."""
+    now = now if now is not None else time.time()
+    d.last_price = None
+    d.last_price_ts = None
+    d.prev_diff_price = None
+    d.prev_diff_ts = None
+    d.db_samples = 0
+    d.year_min = None
+    d.year_max = None
     d.last_change_aed = None
     d.last_change_pct = None
     d.instant_drop_pct = None
@@ -1121,26 +1122,51 @@ def apply_snapshot_stats(d: Deal, snap: dict, cfg: Config) -> None:
     d.year_drop_pct = None
     d.is_all_time_low = False
 
-    if d.price is not None:
-        if d.last_price and d.last_price > 0:
-            diff = round(d.price - d.last_price, 2)
+    rows_yr = snap.get("rows_yr") or []
+    if d.price is not None and d.price > 0 and rows_yr:
+        ceiling = d.price * cfg.max_plunge_ratio
+        sane_rows = [
+            (ts, p)
+            for (ts, p) in rows_yr
+            if 0 < p <= ceiling and not _looks_like_review_count(p, d.reviews_count)
+        ]
+        if sane_rows:
+            last_ts, last_price = sane_rows[0]
+            d.last_price = last_price
+            d.last_price_ts = last_ts
+
+            for ts, p in sane_rows:
+                if abs(p - d.price) > 0.01:
+                    d.prev_diff_price = p
+                    d.prev_diff_ts = ts
+                    break
+
+            vals_yr = [p for (_, p) in sane_rows]
+            vals_30d = [p for (ts, p) in sane_rows if ts >= now - 30 * 86400]
+            d.db_samples = len(vals_yr)
+            d.year_min = min(vals_yr)
+            d.year_max = max(vals_yr)
+
+            diff = round(d.price - last_price, 2)
             d.last_change_aed = diff
-            d.last_change_pct = round((diff / d.last_price) * 100, 1)
+            d.last_change_pct = round((diff / last_price) * 100, 1)
             if diff < -0.01:
-                d.instant_drop_pct = round((-diff / d.last_price) * 100, 1)
+                d.instant_drop_pct = round((-diff / last_price) * 100, 1)
 
-        if snap["median_30d"] and snap["samples_30d"] >= cfg.hist_min_samples:
-            d.hist_median = snap["median_30d"]
-            d.hist_drop_pct = round((1 - d.price / snap["median_30d"]) * 100, 1)
-        elif snap["median_30d"] and snap["samples_30d"] >= 2:
-            d.hist_median = snap["median_30d"]
+            if vals_30d:
+                med_30 = statistics.median(vals_30d)
+                if len(vals_30d) >= 2:
+                    d.hist_median = med_30
+                if len(vals_30d) >= cfg.hist_min_samples:
+                    d.hist_drop_pct = round((1 - d.price / med_30) * 100, 1)
 
-        if snap["median_yr"] and snap["samples_yr"] >= cfg.hist_min_samples:
-            d.year_median = snap["median_yr"]
-            d.year_drop_pct = round((1 - d.price / snap["median_yr"]) * 100, 1)
+            if len(vals_yr) >= cfg.hist_min_samples:
+                med_yr = statistics.median(vals_yr)
+                d.year_median = med_yr
+                d.year_drop_pct = round((1 - d.price / med_yr) * 100, 1)
 
-        if snap["min_yr"] and snap["samples_yr"] >= 2 and d.price < snap["min_yr"] * 0.995:
-            d.is_all_time_low = True
+            if len(vals_yr) >= 2 and d.price < d.year_min * 0.995:
+                d.is_all_time_low = True
 
     recompute_savings(d)
 
@@ -1183,7 +1209,6 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
     range_high = parse_price(raw.get("range_high"))
 
     if price is None:
-        # FIX(13): ignore coupon / savings / instalment lines so "Save AED 20" is not read as the price.
         price_text = "\n".join(
             ln for ln in raw_text.splitlines() if not _PRICE_NOISE_LINE_RE.search(ln)
         )
@@ -1233,7 +1258,6 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
 
     key = deal_key(url)
     if target.kind == "warehouse":
-        # FIX(1): separate price history for the used offer vs. the new product on the same ASIN.
         key = f"{key}{WAREHOUSE_KEY_SUFFIX}"
 
     d = Deal(
@@ -1301,7 +1325,10 @@ def parse_watch_card(raw: dict) -> WatchItem | None:
                 except ValueError:
                     pass
         if price is None:
-            nums = prices_in_text(text)
+            price_text = "\n".join(
+                ln for ln in raw_text.splitlines() if not _PRICE_NOISE_LINE_RE.search(ln)
+            )
+            nums = prices_in_text(price_text)
             if nums:
                 price = nums[0]
 
@@ -1314,7 +1341,7 @@ def parse_watch_card(raw: dict) -> WatchItem | None:
     elif price is not None:
         in_stock = True
     else:
-        in_stock = None   # FIX(10): unknown — a parsing failure must not look like "out of stock"
+        in_stock = None
 
     image = raw.get("image") or ""
     return WatchItem(
@@ -1375,9 +1402,6 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 
 
 class Store:
-    """SQLite store. With read_only=True (used by --dry-run) every write is a no-op, so a test run never
-    changes price history, review/alert state, cursors or the category tree.  FIX(7)"""
-
     def __init__(self, path: str, read_only: bool = False):
         self.read_only = read_only
         self.db = sqlite3.connect(path)
@@ -1426,7 +1450,6 @@ class Store:
         return added
 
     def pick_next_subnodes(self, limit: int) -> list[sqlite3.Row]:
-        """Pick least-recently-crawled sub-nodes while preferring distinct category buckets."""
         rows = self.db.execute(
             """SELECT * FROM category_nodes
                WHERE fail_count < 3
@@ -1521,45 +1544,12 @@ class Store:
         )
 
     def snapshot_stats(self, key: str, current_price: float | None, now: float, year_days: int = 365) -> dict:
-        last_row = self.db.execute(
-            "SELECT price, ts FROM prices WHERE key=? ORDER BY ts DESC LIMIT 1", (key,)
-        ).fetchone()
-        last_price = float(last_row["price"]) if last_row else None
-        last_ts = float(last_row["ts"]) if last_row else None
-
-        prev_diff_price = None
-        prev_diff_ts = None
-        if current_price is not None:
-            diff_row = self.db.execute(
-                "SELECT price, ts FROM prices WHERE key=? AND ABS(price - ?) > 0.01 ORDER BY ts DESC LIMIT 1",
-                (key, current_price),
-            ).fetchone()
-            if diff_row:
-                prev_diff_price = float(diff_row["price"])
-                prev_diff_ts = float(diff_row["ts"])
-
-        rows_30d = self.db.execute(
-            "SELECT price FROM prices WHERE key=? AND ts>=?", (key, now - 30 * 86400)
-        ).fetchall()
-        vals_30d = [float(r["price"]) for r in rows_30d]
-
         rows_yr = self.db.execute(
-            "SELECT price FROM prices WHERE key=? AND ts>=?", (key, now - year_days * 86400)
+            "SELECT ts, price FROM prices WHERE key=? AND ts>=? ORDER BY ts DESC",
+            (key, now - year_days * 86400),
         ).fetchall()
-        vals_yr = [float(r["price"]) for r in rows_yr]
-
         return {
-            "last_price": last_price,
-            "last_ts": last_ts,
-            "prev_diff_price": prev_diff_price,
-            "prev_diff_ts": prev_diff_ts,
-            "median_30d": statistics.median(vals_30d) if vals_30d else None,
-            "min_30d": min(vals_30d) if vals_30d else None,
-            "samples_30d": len(vals_30d),
-            "median_yr": statistics.median(vals_yr) if vals_yr else None,
-            "min_yr": min(vals_yr) if vals_yr else None,
-            "max_yr": max(vals_yr) if vals_yr else None,
-            "samples_yr": len(vals_yr),
+            "rows_yr": [(float(r["ts"]), float(r["price"])) for r in rows_yr if r["price"] and r["price"] > 0],
         }
 
     def record_price(self, d: Deal, now: float) -> None:
@@ -1608,6 +1598,26 @@ class Store:
         self.db.execute("DELETE FROM market_cache WHERE ts<?", (now - 14 * 86400,))
         self.db.commit()
 
+    def purge_corrupt_outliers(self, ratio_threshold: float = 8.0) -> int:
+        if self.read_only:
+            return 0
+        keys = self.db.execute(
+            "SELECT key, MIN(price) AS min_p, MAX(price) AS max_p, COUNT(*) AS cnt FROM prices WHERE price > 0 GROUP BY key HAVING cnt >= 2"
+        ).fetchall()
+        deleted = 0
+        for row in keys:
+            min_p = float(row["min_p"])
+            max_p = float(row["max_p"])
+            if min_p < 5.0 or max_p <= min_p * ratio_threshold:
+                continue
+            cutoff = min_p * ratio_threshold
+            cur = self.db.execute("DELETE FROM prices WHERE key=? AND price > ?", (row["key"], cutoff))
+            if cur.rowcount > 0:
+                log.info("  [PURGED] %s: deleted %d rows > AED %.2f (min=%.2f, max=%.2f)", row["key"], cur.rowcount, cutoff, min_p, max_p)
+                deleted += cur.rowcount
+        self.db.commit()
+        return deleted
+
     def meta_get(self, k: str) -> str | None:
         row = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
         return row["v"] if row else None
@@ -1632,7 +1642,6 @@ class Store:
         for url in urls if isinstance(urls, list) else []:
             if not isinstance(url, str):
                 continue
-            # FIX(4): only mark as reviewed (not alerted with a NULL price, which blocked the item forever).
             self.db.execute(
                 """INSERT OR IGNORE INTO products
                    (key,url,first_seen,last_seen,last_review_ts)
@@ -1647,7 +1656,7 @@ class Store:
 
 
 # --------------------------------------------------------------------------- #
-# Hybrid UAE Market Price Verifier (Local Competitor DBs + Live Search Grounding)
+# Hybrid UAE Market Price Verifier (Local Competitor DBs + Optional Live Search)
 # --------------------------------------------------------------------------- #
 _TOKEN_STOPWORDS = frozenset({
     "the", "and", "for", "with", "from", "new", "original", "uae", "version", "edition",
@@ -1684,6 +1693,7 @@ def load_local_competitor_index(exclude_db: str, now: float) -> list[dict]:
         os.path.abspath("deals.db"),
         os.path.abspath("deals_now.db"),
         os.path.abspath("deals_eg.db"),
+        os.path.abspath("deals_under50.db"),
     }
     entries: list[dict] = []
     cutoff = now - 14 * 86400
@@ -1886,7 +1896,7 @@ Respond ONLY with this JSON object and nothing else:
             time.sleep(0.4)
         except Exception as e:
             err_s = str(e).lower()
-            log.warning("Live market check skipped for %s: %s", d.key, e)
+            log.warning("Live market check skipped for %s: %s", d.key, str(e).splitlines()[0][:140])
             if any(k in err_s for k in ("not supported", "quota", "429", "403", "permission", "invalid_argument")):
                 log.warning("Disabling live market search for the remainder of this run to keep workflow healthy.")
                 self.search_disabled = True
@@ -2026,15 +2036,23 @@ def confirm_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
         return "", ""
 
     # Tier 1: Price Glitch Radar (🚨🚨)
-    if (d.instant_drop_pct or 0) >= cfg.glitch_drop_pct and (d.last_price or 0) >= 35:
+    if (
+        (d.instant_drop_pct or 0) >= cfg.glitch_drop_pct
+        and (d.last_price or 0) >= 35
+        and not _looks_like_review_count(d.last_price or 0, d.reviews_count)
+    ):
         return "glitch", f"انهيار موثّق بنسبة {d.instant_drop_pct:g}% عن آخر رصد (كان AED {d.last_price:,.2f})"
 
-    if d.hist_median and d.db_samples >= 2:
+    if d.hist_median and d.db_samples >= 2 and not _looks_like_review_count(d.hist_median, d.reviews_count):
         drop_vs_med = round((1 - d.price / d.hist_median) * 100, 1)
         if drop_vs_med >= cfg.glitch_drop_pct and d.hist_median >= 35:
             return "glitch", f"انهيار موثّق بنسبة {drop_vs_med:g}% عن متوسط 30 يوم (AED {d.hist_median:,.2f})"
 
-    if (d.year_drop_pct or 0) >= cfg.glitch_drop_pct and (d.year_median or 0) >= 35:
+    if (
+        (d.year_drop_pct or 0) >= cfg.glitch_drop_pct
+        and (d.year_median or 0) >= 35
+        and not _looks_like_review_count(d.year_median or 0, d.reviews_count)
+    ):
         return "glitch", f"انهيار موثّق بنسبة {d.year_drop_pct:g}% عن المتوسط السنوي (AED {d.year_median:,.2f})"
 
     vp = d.variant_price if d.variant_price is not None else d.price
@@ -2058,14 +2076,14 @@ def confirm_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
         return "glitch", f"خصم استثنائي موثّق {eff_pct:g}% (توفير AED {(ref_before - d.price):,.2f})"
 
     # Tier 2: Big-Savings Radar (💥💰⚡)
-    if d.last_price and d.last_price > d.price:
+    if d.last_price and d.last_price > d.price and not _looks_like_review_count(d.last_price, d.reviews_count):
         saved_last = round(d.last_price - d.price, 2)
         if (d.instant_drop_pct or 0) >= cfg.savings_radar_drop_pct and d.last_price >= 50:
             return "big_savings", f"انخفاض قوي موثّق {d.instant_drop_pct:g}% عن آخر رصد — توفير فوري AED {saved_last:,.2f}"
         if (d.instant_drop_pct or 0) >= cfg.savings_radar_min_drop_pct and saved_last >= cfg.savings_radar_min_aed:
             return "big_savings", f"توفير نقدي ضخم AED {saved_last:,.2f} (-{d.instant_drop_pct:g}%) عن آخر رصد (كان AED {d.last_price:,.2f})"
 
-    if d.hist_median and d.db_samples >= 2 and d.hist_median > d.price:
+    if d.hist_median and d.db_samples >= 2 and d.hist_median > d.price and not _looks_like_review_count(d.hist_median, d.reviews_count):
         drop_vs_med = round((1 - d.price / d.hist_median) * 100, 1)
         saved_med = round(d.hist_median - d.price, 2)
         if drop_vs_med >= cfg.savings_radar_drop_pct and d.hist_median >= 50:
@@ -2073,7 +2091,7 @@ def confirm_radar_signal(d: Deal, cfg: Config) -> tuple[str, str]:
         if drop_vs_med >= cfg.savings_radar_min_drop_pct and saved_med >= cfg.savings_radar_min_aed:
             return "big_savings", f"توفير نقدي ضخم AED {saved_med:,.2f} (-{drop_vs_med:g}%) عن متوسط 30 يوم"
 
-    if d.year_median and d.year_median > d.price:
+    if d.year_median and d.year_median > d.price and not _looks_like_review_count(d.year_median, d.reviews_count):
         saved_yr = round(d.year_median - d.price, 2)
         if (d.year_drop_pct or 0) >= cfg.savings_radar_drop_pct and d.year_median >= 50:
             return "big_savings", f"أقل من المتوسط السنوي بـ {d.year_drop_pct:g}% — توفير فوري AED {saved_yr:,.2f}"
@@ -2231,8 +2249,6 @@ def should_review(prev, d: Deal, now: float, cfg: Config) -> bool:
 
     curr_price = d.effective_price if d.effective_price is not None else d.price
 
-    # FIX(4)+(9): a NULL alert price (legacy import) no longer locks the item forever, and an alerted item
-    # becomes eligible again after REALERT_DAYS (0 = never) even without a further 5% drop.
     if prev["last_alert_ts"] is not None and prev["last_alert_price"] is not None:
         alert_price = prev["last_alert_price"]
         if curr_price and curr_price <= alert_price * (1 - cfg.redrop_pct / 100):
@@ -2312,7 +2328,6 @@ JS_EXTRACT_DIRECTORY_NODES = r"""
 }
 """
 
-# FIX: no hashed CSS-module class names (they change on every Amazon deploy).
 JS_EXTRACT_SIDEBAR_NODES = r"""
 () => {
   const out = [];
@@ -2344,13 +2359,17 @@ JS_EXTRACT_SIDEBAR_NODES = r"""
 }
 """
 
+# FIX(14): include `.p13n-sc-price, [class*="p13n-sc-price"]` for Best Sellers / Movers / Charts cards.
 JS_EXTRACT = r"""
 els => els.map(e => {
   const h2 = e.querySelector('h2');
   const h2Link = h2 ? (h2.querySelector('a') || h2.closest('a')) : null;
   const a = h2Link || e.querySelector('a[data-testid="product-card-link"], a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/deal/"]');
   const rangeEls = Array.from(e.querySelectorAll('.a-price-range .a-price .a-offscreen'));
-  const priceEl = rangeEls[0] || e.querySelector('.a-price:not(.a-text-price) .a-offscreen');
+  const priceEl =
+    rangeEls[0] ||
+    e.querySelector('.a-price:not(.a-text-price) .a-offscreen') ||
+    e.querySelector('.p13n-sc-price, [class*="p13n-sc-price"]');
   const rangeHighEl = rangeEls.length >= 2 ? rangeEls[rangeEls.length - 1] : null;
   const oldEl = e.querySelector('.a-price.a-text-price .a-offscreen, .a-text-price .a-offscreen');
   const img = e.querySelector('img');
@@ -2367,7 +2386,7 @@ els => els.map(e => {
     e.querySelector('[class*="ProductCard"][class*="title"], [class*="DealTitle"]');
   const fallbackTitleEl = e.querySelector('[class*="title"], [class*="Title"]');
   const ratingEl = e.querySelector('.a-icon-star-small .a-icon-alt, .a-icon-star .a-icon-alt');
-  const reviewsEl = e.querySelector('a[href*="#customerReviews"] span, span.s-underline-text');
+  const reviewsEl = e.querySelector('a[href*="#customerReviews"] span, span.s-underline-text, a[href*="/product-reviews/"] span.a-size-small');
   const couponEl = e.querySelector(
     '.s-coupon-unclipped, .s-coupon-highlight-color, [data-testid*="coupon"], span.couponLabelText, label[id^="couponText"]'
   );
@@ -2460,7 +2479,7 @@ JS_EXTRACT_PRODUCT_DETAILS = r"""
   }
 
   const avail = txt('#availability') || txt('#outOfStock');
-  const outOfStock = /currently unavailable|temporarily out of stock|غير متوفر حالياً|نفد المخزون/i.test(avail);
+  const outOfStock = /currently unavailable|temporarily out of stock|غير متوفر|نفد المخزون/i.test(avail);
 
   const ratingEl = document.querySelector('#acrPopover');
   const ratingText = ratingEl
@@ -2525,7 +2544,7 @@ JS_EXTRACT_PRODUCT_DETAILS = r"""
     '.swatchAvailable',
     '.swatchSelect',
   ].join(', ');
-  const pRe = /(?:AED|Dhs?\.?|د\.إ\.?|درهم)\s*(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s*(?:AED|Dhs?\b|درهم)/i;
+  const pRe = /(?:AED|Dhs?\.?|د\.إ\.?|درهم)[ \t]*(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)[ \t]*(?:AED|Dhs?\b|درهم)/i;
   document.querySelectorAll(varSelectors).forEach(li => {
     const cls = (li.className || '').toLowerCase();
     if (cls.includes('unavailable') || li.getAttribute('aria-disabled') === 'true') return;
@@ -2581,7 +2600,6 @@ def is_blocked(page) -> bool:
 
 
 def refresh_site_directory_tree(page, store: Store, cfg: Config, now: float) -> None:
-    """Seed & refresh the dynamic sub-category tree from /gp/site-directory every TREE_REFRESH_DAYS."""
     if not cfg.tree_discovery_enabled:
         return
     last_ts = float(store.meta_get("tree_last_refresh_ts") or 0)
@@ -2761,7 +2779,6 @@ def find_next_page_url(page, next_page_num: int) -> str | None:
 
 
 def fetch_target(page, target: Target, cfg: Config, debug: bool) -> tuple[list[dict] | None, list[dict]]:
-    """Fetch product cards + opportunistically harvest sub-category sidebar nodes on page 1 (zero extra loads)."""
     all_rows: dict[str, dict] = {}
     harvested_nodes: list[dict] = []
     current_url = target.url
@@ -2785,7 +2802,6 @@ def fetch_target(page, target: Target, cfg: Config, debug: bool) -> tuple[list[d
                 except PWTimeout:
                     raise ScrapeError("no product cards appeared")
 
-                # Zero-cost opportunistic harvesting of deeper sub-category Browse Nodes on page 1
                 if page_num == 1 and cfg.tree_discovery_enabled and target.kind in (
                     "tracked_search", "fashion_clearance", "bestsellers", "subnode"
                 ):
@@ -2884,9 +2900,6 @@ def fetch_watchlist(page, url: str, cfg: Config, debug: bool) -> list[WatchItem]
 
 
 def analyze_variants(d: Deal, raw_variants: list[dict], cfg: Config) -> None:
-    """FIX(2): record the cheapest variant separately (variant_price / variant_url) instead of overwriting
-    d.price / d.url. The listing's own price, old price, discount, key and stock status stay consistent,
-    so the parent ASIN's price history is not polluted with another variant's price."""
     parsed = []
     for rv in raw_variants or []:
         p = parse_price(rv.get("price"))
@@ -2928,8 +2941,6 @@ def analyze_variants(d: Deal, raw_variants: list[dict], cfg: Config) -> None:
 def enrich_single_deal(page, d: Deal, snap: dict | None, cfg: Config) -> str:
     if d.enriched:
         return "ok"
-    # FIX(1): /dp/ASIN shows the NEW-item buybox. For warehouse (used) offers we only take the title and
-    # ratings from it, and keep the used price / seller / condition we got from the warehouse listing.
     is_resale = d.kind == "warehouse"
     try:
         resp = page.goto(d.url, timeout=22_000, wait_until="domcontentloaded")
@@ -3027,7 +3038,6 @@ class ZeroDelayDispatcher:
     def can_send(self, category: str) -> bool:
         if self.total_sent >= self.cfg.max_glitch_alerts:
             return False
-        # FIX(8): honour MAX_PER_CATEGORY_HOT instead of a hard-coded 2 (0 = unlimited).
         cap = self.cfg.max_per_category_hot
         if cap > 0 and self.cat_counts.get(category, 0) >= cap:
             return False
@@ -3038,8 +3048,6 @@ class ZeroDelayDispatcher:
             return False
         if not should_review(prev, d, now, self.cfg):
             return False
-        # FIX(5): a "verified" radar alert requires the /dp page check. Unverified hits fall through to the
-        # regular AI-review path instead of being sent instantly on card data.
         if self.cfg.enrich_details and not d.enriched:
             return False
 
@@ -3120,9 +3128,9 @@ For EVERY item that qualifies (score >= {cfg.min_ai_score}), return:
 - id: exact input id
 - score: 1 to 10
 - tag: MUST be one of:
-    * "resale_steal" -> Priced clearly below real UAE market/retail value or huge hidden size drop.
-    * "value_gem"    -> High utility, brand quality, or specs for a surprisingly low price (even at 0% discount).
-    * "deal"         -> Solid genuine discount or verified DB price drop.
+  - "resale_steal" -> Priced clearly below real UAE market/retail value or huge hidden size drop.
+  - "value_gem"    -> High utility, brand quality, or specs for a surprisingly low price (even at 0% discount).
+  - "deal"         -> Solid genuine discount or verified DB price drop.
 - reason: One crisp Arabic sentence (max 115 chars) explaining WHY it's a real win in the UAE market.
 
 Calibration (1–10):
@@ -3185,25 +3193,37 @@ def review_batch(client, cfg: Config, batch: list[Deal]) -> list[Verdict] | None
         response_schema=list[Verdict],
         temperature=0.25,
     )
-    for attempt in range(1, 3):
-        try:
-            resp = client.models.generate_content(model=cfg.gemini_model, contents=payload, config=config)
-            parsed = getattr(resp, "parsed", None)
-            if parsed is None:
-                raw_list = json.loads(resp.text)
-                parsed = [
-                    Verdict(
-                        id=int(x["id"]),
-                        score=int(x["score"]),
-                        tag=str(x.get("tag") or "deal"),
-                        reason=str(x.get("reason") or ""),
-                    )
-                    for x in raw_list
-                ]
-            return list(parsed)
-        except Exception as e:
-            log.warning("Gemini batch failed (attempt %d): %s", attempt, e)
-            time.sleep(3 * attempt)
+    model_chain = [cfg.gemini_model] + [m for m in cfg.fallback_models if m != cfg.gemini_model]
+    for model_name in model_chain:
+        for attempt in range(1, 4):
+            try:
+                resp = client.models.generate_content(model=model_name, contents=payload, config=config)
+                parsed = getattr(resp, "parsed", None)
+                if parsed is None:
+                    raw_text = (getattr(resp, "text", None) or "").strip()
+                    if not raw_text:
+                        raise ValueError("empty response from Gemini")
+                    raw_list = json.loads(raw_text)
+                    parsed = [
+                        Verdict(
+                            id=int(x["id"]),
+                            score=int(x["score"]),
+                            tag=str(x.get("tag") or "deal"),
+                            reason=str(x.get("reason") or ""),
+                        )
+                        for x in raw_list
+                    ]
+                if model_name != cfg.gemini_model:
+                    log.info("Gemini review succeeded via fallback model: %s", model_name)
+                return list(parsed)
+            except Exception as e:
+                err_s = str(e)
+                log.warning("Gemini batch (%s, attempt %d/3) failed: %s", model_name, attempt, err_s.splitlines()[0][:140])
+                low_err = err_s.lower()
+                if any(k in low_err for k in ("404", "not found", "permission", "invalid_argument")):
+                    break
+                if attempt < 3:
+                    time.sleep(min(25.0, 3.5 * (2 ** (attempt - 1)) + random.uniform(0.5, 1.5)))
     return None
 
 
@@ -3479,6 +3499,8 @@ def format_message(d: Deal, v: Verdict | None, cfg: Config, now: float, radar_ki
         lines.append(f"⭐ التقييم: {d.rating:.1f}/5{rev}")
     if d.condition:
         lines.append(f"🔧 الحالة: {esc(d.condition)}")
+    elif d.kind == "warehouse":
+        lines.append("🔧 الحالة: مستعمل (اختر عرض Amazon Warehouse من خيارات الشراء)")
 
     if radar_kind and d.glitch_reason:
         lbl = "⚡ سبب تنبيه الرادار" if radar_kind == "glitch" else "💰 رصد رادار التوفير"
@@ -3644,7 +3666,6 @@ def process_watchlist(
     sent = 0
     for item in items:
         if item.in_stock is None:
-            # FIX(10): could not read the price and no "unavailable" marker — keep the stored state untouched.
             log.info("Watchlist: price unreadable for %s this run; skipping without alert", item.key)
             continue
         prev = store.watch_get(item.key)
@@ -3825,10 +3846,7 @@ def run(cfg: Config, debug: bool = False) -> int:
                 except Exception as e:
                     log.warning("Warm-up visit failed: %s", e)
 
-                # Step 1: Ensure Dynamic Sub-Category Tree is seeded/refreshed from /gp/site-directory
                 refresh_site_directory_tree(page, store, cfg, start_now)
-
-                # Step 2: Build this run's stratified targets (Core + Special Hubs + 22-Dept Tracks + Sub-Nodes)
                 targets = build_targets(cfg, store)
 
                 seen: set[str] = set()
@@ -3838,7 +3856,6 @@ def run(cfg: Config, debug: bool = False) -> int:
                     rows, harvested_nodes = fetch_target(page, target, cfg, debug)
                     sec_now = time.time()
 
-                    # Save newly discovered deeper sub-category Browse Nodes into the tree DB
                     if harvested_nodes:
                         store.upsert_nodes(harvested_nodes, sec_now)
 
@@ -3871,7 +3888,6 @@ def run(cfg: Config, debug: bool = False) -> int:
                         target_deals.append(d)
                     log.info("%s: %d usable products", target.name, len(target_deals))
 
-                    # --- Immediate Snapshot + Zero-Delay Radar Verification for THIS section/sub-node ---
                     sec_radar_hits: list[Deal] = []
                     for d in target_deals:
                         prev = store.get(d.key)
@@ -3879,7 +3895,7 @@ def run(cfg: Config, debug: bool = False) -> int:
                         snap = store.snapshot_stats(d.key, d.price, sec_now, year_days=cfg.hist_year_days)
                         snapshots[d.key] = snap
 
-                        apply_snapshot_stats(d, snap, cfg)
+                        apply_snapshot_stats(d, snap, cfg, sec_now)
                         r_kind, r_reason = detect_radar_signal(d, cfg)
                         if r_kind:
                             d.is_potential_glitch = True
@@ -3896,7 +3912,6 @@ def run(cfg: Config, debug: bool = False) -> int:
                         for d in sec_radar_hits:
                             if zero_delay.total_sent >= cfg.max_glitch_alerts:
                                 break
-                            # FIX(6): a full category must not stop hits from OTHER categories in this section.
                             if not zero_delay.can_send(d.category):
                                 continue
                             if cfg.enrich_details and not enrichment_blocked:
@@ -3941,7 +3956,6 @@ def run(cfg: Config, debug: bool = False) -> int:
                 radar_left = [d for d in candidates if d.is_potential_glitch and d.key not in zero_delay.handled_keys]
                 normal_pre = [d for d in candidates if not d.is_potential_glitch and d.key not in zero_delay.handled_keys]
                 normal_pre.sort(key=candidate_priority, reverse=True)
-                # FIX: no hard floor of 30, so the total stays within MAX_AI_ITEMS.
                 normal_cap = max(0, cfg.max_ai_items - len(selected_gems) - len(radar_left))
                 selected_normal = pick_diverse(normal_pre, normal_cap, cat_fn=lambda d: d.category)
 
@@ -3958,7 +3972,6 @@ def run(cfg: Config, debug: bool = False) -> int:
                 log.info("Category breakdown entering enrichment/review: %s", cat_summary)
 
                 if cfg.enrich_details and candidates and not enrichment_blocked:
-                    # Radar hits that were not verified inline go first.
                     to_enrich_pool = [d for d in candidates if not d.enriched]
                     radar_pool = [d for d in to_enrich_pool if d.is_potential_glitch]
                     rest_pool = [d for d in to_enrich_pool if not d.is_potential_glitch]
@@ -4146,8 +4159,16 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Amazon.ae full-tree smart deal hunter")
     ap.add_argument("--dry-run", action="store_true", help="print alerts instead of sending them (no DB writes)")
     ap.add_argument("--debug", action="store_true", help="save screenshot + HTML when a page fails")
+    ap.add_argument("--clean-outliers", action="store_true", help="purge corrupted >8x price spikes from deals.db and exit")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.clean_outliers:
+        db_path = os.environ.get("DB_PATH") or "deals.db"
+        store = Store(db_path)
+        removed = store.purge_corrupt_outliers(ratio_threshold=8.0)
+        log.info("Outlier cleanup finished -> removed %d corrupted price rows from %s.", removed, db_path)
+        store.close()
+        return 0
     cfg = Config.from_env(dry_run=args.dry_run)
     return run(cfg, debug=args.debug)
 
