@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
-Amazon.ae Full-Site Mega-Discount & Glitch Sniper (Outlier Guard + Sidebar Debug + Model Fallback)
-==================================================================================================
-Fixes applied from live log analysis:
-1. Comma-decimal parsing fix in `parse_price()` (e.g. "132,53" -> 132.53, "25,00" -> 25.00).
-2. DB Outlier Guard (`MEGA_MAX_PLUNGE_RATIO`, default 5.5x) ignores corrupted historical prices
-   in `deals.db` (e.g., 34,895 vs 29.10) instead of blasting false instant plunge alerts, caps
-   instant plunges (`MEGA_MAX_INSTANT_PLUNGES=3`), and requires corroboration (2+ clean samples
-   or matching `old_price`).
-3. Optional `--clean-outliers` CLI flag to purge absurd >8x corrupted spikes from `deals.db`.
-4. Expanded sidebar discount discovery + one-time `[SIDEBAR_DEBUG]` dump on Electronics if no
-   discount refinement link is found.
-5. Multi-model fallback chain (`MEGA_FALLBACK_MODELS`) + smaller AI batches (15) for 503 resilience.
+Amazon.ae Full-Site Mega-Discount & Glitch Sniper
+=================================================
+Synced with amazon_deals_hunter.py protections:
+1. Same-line `[ \t]*` price regex + `_PRICE_NOISE_LINE_RE` + `.p13n-sc-price` selector
+   (prevents review counts like 15,381 or 18,859 from ever being parsed as AED prices).
+2. Review-count collision guard (`_looks_like_review_count`) + DB Outlier Guard
+   (`MEGA_MAX_PLUNGE_RATIO=5.5`) + `--clean-outliers` CLI to purge corrupted DB rows.
+3. Warehouse key separation (`:wh`) matching `amazon_deals_hunter.py` so used & new
+   price histories never mix in `deals.db`, and `/dp/ASIN` never overwrites used prices.
+4. Comma-decimal parsing fix, expanded sidebar discount discovery + `[SIDEBAR_DEBUG]`,
+   and multi-model fallback chain (`MEGA_FALLBACK_MODELS`) for 503 resilience.
 
 Usage:
     python amazon_mega_70.py
@@ -45,6 +44,7 @@ from pydantic import BaseModel
 log = logging.getLogger("mega-70-sniper")
 
 BASE_URL = "https://www.amazon.ae"
+WAREHOUSE_KEY_SUFFIX = ":wh"
 
 
 # --------------------------------------------------------------------------- #
@@ -218,6 +218,8 @@ class Deal:
     bank_price_after: float | None = None
     bank_min_spend: float | None = None
     cheapest_variant: str = ""
+    variant_price: float | None = None
+    variant_url: str = ""
     variant_sibling_price: float | None = None
     variant_drop_pct: float | None = None
     market_store: str = ""
@@ -263,9 +265,17 @@ ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)")
 ASIN_ONLY_RE = re.compile(r"[A-Z0-9]{10}")
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 _NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+# Same-line spaces ONLY (`[ \t]*`) — never cross newlines and merge review counts with "AED"
 _TEXT_PRICE_RE = re.compile(
-    r"(?:AED|Dhs?\.?|د\.إ\.?|درهم)\s*(?P<a>\d[\d,]*(?:\.\d+)?)"
-    r"|(?P<b>\d[\d,]*(?:\.\d+)?)\s*(?:AED|Dhs?\b|درهم)",
+    r"(?:AED|Dhs?\.?|د\.إ\.?|درهم)[ \t]*(?P<a>\d[\d,]*(?:\.\d+)?)"
+    r"|(?P<b>\d[\d,]*(?:\.\d+)?)[ \t]*(?:AED|Dhs?\b|درهم)",
+    re.I,
+)
+_PRICE_NOISE_LINE_RE = re.compile(
+    r"save|coupon|voucher|\boff\b|cash\s*back|/\s*mo\b|per\s+month|monthly|bank|"
+    r"out\s+of\s+5|stars?|ratings?|reviews?|"
+    r"وفر|توفير|خصم|قسيمة|كوبون|بنك|شهري|قسط|أقساط|من\s*أصل\s*5|نجوم|تقييم",
     re.I,
 )
 _BADGE_RE = re.compile(
@@ -291,23 +301,23 @@ _JUNK_ITEM_RE = re.compile(
 # Priority sorting ONLY (never used to silently drop items)
 _TOP_BRANDS_RE = re.compile(
     r"\b(?:"
-    r"apple|iphone|ipad|airpods|macbook|samsung|galaxy|sony|playstation|nintendo|xbox|lg|tcl|hisense|xiaomi|huawei|honor|oneplus|google\s*pixel|nothing|kindle|"
+    r"apple|iphone|ipad|airpods|macbook|samsung|galaxy|sony|playstation|nintendo|xbox|lg|tcl|hisense|xiaomi|huawei|honor|oneplus|google\s*pixel|nothing\s*(?:phone|ear)|kindle|"
     r"asus|lenovo|thinkpad|legion|msi|hp|dell|acer|gigabyte|razer|logitech|corsair|steelseries|hyperx|keychron|elgato|8bitdo|gamesir|"
     r"anker|ugreen|baseus|spigen|belkin|sharge|aukey|sandisk|western\s*digital|wd|crucial|kingston|seagate|lexar|tp-?link|netgear|"
     r"bose|jbl|sennheiser|marshall|beats|soundcore|shokz|garmin|casio|g-?shock|seiko|citizen|tissot|fossil|michael\s*kors|emporio\s*armani|"
     r"yamaha|roland|fender|shure|rode|focusrite|canon|nikon|fujifilm|gopro|dji|epson|brother|cricut|"
-    r"dyson|philips|hue|de'?longhi|delonghi|nespresso|breville|sage|braun|oral-?b|bosch|tefal|ninja|kenwood|black\+?decker|karcher|makita|dewalt|stanley|"
+    r"dyson|philips|hue|de'?longhi|delonghi|nespresso|breville|sage\s*(?:the\s*)?(?:barista|bambino|oracle|appliances)|braun|oral-?b|bosch|tefal|ninja|kenwood|black\+?decker|karcher|makita|dewalt|stanley|"
     r"shark|roborock|dreame|ecovacs|tineco|instant\s*pot|nutribullet|pyrex|joseph\s*joseph|oxo|brabantia|zwilling|wmf|bialetti|weber|"
-    r"persil|ariel|tide|finish|fairy|dettol|dove|nivea|cerave|la\s*roche-?posay|eucerin|bioderma|loreal|l'or[eé]al|gillette|pampers|"
+    r"persil|ariel|tide|finish\s*(?:quantum|powerball|all\s*in\s*1|dishwasher)|fairy|dettol|dove|nivea|cerave|la\s*roche-?posay|eucerin|bioderma|loreal|l'or[eé]al|gillette|pampers|"
     r"lavazza|illy|kimbo|segafredo|starbucks|davidoff|lindt|ferrero|lego|contigo|hydro\s*flask|yeti|thermos|"
-    r"spartan|trinx|trek|giant|shimano|schwinn|wilson|yonex|brembo|denso|ngk|castrol|mobil\s*1|meguiar'?s|3m|70mai|viofo|"
+    r"spartan|trinx|trek|giant\s*(?:bicycle|bike)|shimano|schwinn|wilson|yonex|brembo|denso|ngk|castrol|mobil\s*1|meguiar'?s|3m\s+(?:scotch|command|littmann|nexcare|filtrete)|70mai|viofo|"
     r"nike|adidas|puma|new\s*balance|skechers|asics|under\s*armour|timberland|crocs|clarks|dockers|birkenstock|vans|converse|reebok|"
     r"allbirds|hoka|salomon|brooks|on\s*running|merrell|columbia|north\s*face|patagonia|isdin|"
-    r"tommy\s*hilfiger|calvin\s*klein|lacoste|levi'?s|jack\s*(?:&|and)\s*jones|boss|ralph\s*lauren|mango|guess|aldo|carter'?s|chicco|graco|samsonite|american\s*tourister|"
+    r"tommy\s*hilfiger|calvin\s*klein|lacoste|levi'?s|jack\s*(?:&|and)\s*jones|hugo\s*boss|ralph\s*lauren|mango\s*(?:women|men|man|kids)|guess|aldo|carter'?s|chicco|graco|samsonite|american\s*tourister|"
     r"dior|chanel|versace|gucci|prada|burberry|givenchy|yves\s*saint\s*laurent|ysl|jo\s*malone|creed|lattafa|armaf|rasasi"
     r")\b|"
-    r"(?:أبل|آيفون|آيباد|سامسونج|سوني|بلايستيشن|نينتندو|إل\s*جي|شاومي|هواوي|لينوفو|أسوس|إتش\s*بي|ديل|كيندل|"
-    r"أنكر|يوجرين|لوجيتك|سانديسك|فيليبس|ديلونجي|براون|تيفال|بوش|نينجا|دايسون|نايك|أديداس|بوما|سكيتشرز|كلاركس|دوكرز|جاك\s*(?:أند|اند|&)\s*جونز|لافازا|إيلي|سيرافي|ليفايز)",
+    r"(?<![\u0600-\u06ff])(?:أبل|آيفون|آيباد|سامسونج|سوني|بلايستيشن|نينتندو|إل\s*جي|شاومي|هواوي|لينوفو|أسوس|إتش\s*بي|ديل|كيندل|"
+    r"أنكر|يوجرين|لوجيتك|سانديسك|فيليبس|ديلونجي|براون|تيفال|بوش|نينجا|دايسون|نايك|أديداس|بوما|سكيتشرز|كلاركس|دوكرز|جاك\s*(?:أند|اند|&)\s*جونز|لافازا|إيلي|سيرافي|ليفايز)(?![\u0600-\u06ff])",
     re.I,
 )
 
@@ -323,7 +333,8 @@ _BANK_PROMO_RE = re.compile(
     r"\b(?:bank|amazon\s*card|credit\s*card|debit\s*card|cardholder|mastercard|visa|amex|"
     r"ila\s*(?:bank|mastercard|card)?|adcb|enbd|emirates\s*nbd|emirates\s*islamic|eib|fab|first\s*abu\s*dhabi|mashreq|dib|"
     r"dubai\s*islamic|hsbc|cbd|rakbank|adib|sib|tabby|tamara|instant\s*bank|bank\s*discount)\b|"
-    r"(?:بنك|بطاقة\s*أمازون|بطاق[ةات]|ماستركارد|فيزا|ائتمان|الإمارات\s*الإسلامي|الإمارات\s*دبي|أبوظبي\s*التجاري|أبوظبي\s*الأول|المشرق|دبي\s*الإسلامي|تابي|تمارا|تقسيط)",
+    r"(?:بنك|بطاقة\s*أمازون|بطاق(?:ة|ات)\s*(?:ال)?(?:ائتمان(?:ية)?|خصم|مصرفية|بنكية|مسبقة\s*الدفع)|"
+    r"ماستركارد|فيزا|ائتمان|الإمارات\s*الإسلامي|الإمارات\s*دبي|أبوظبي\s*التجاري|أبوظبي\s*الأول|المشرق|دبي\s*الإسلامي|تابي|تمارا|تقسيط)",
     re.I,
 )
 
@@ -371,7 +382,8 @@ _COUPON_SAVE_AED_RE = re.compile(
 _MULTI_BUY_RE = re.compile(r"\b(?:on\s+[2-9]|buy\s+[2-9]|when\s+you\s+buy\s+[2-9]|subscribe)\b|عند\s+شراء\s+[2-9٢-٩]|اشتراك", re.I)
 _NOISE_TITLE_RE = re.compile(
     r"^\s*(?:deal\s*price|list\s*price|typical\s*price|was\s*:|\d{1,2}\s*%\s*off|limited[\s-]+time\s+deal|"
-    r"sponsored|best\s*seller|amazon['’]s\s*choice|سعر\s+العرض|عرض\s+محدود|خصم\s+\d|مُموَّل|ممول|(?:AED|درهم)\s*\d)",
+    r"sponsored|best\s*seller|amazon['’]s\s*choice|سعر\s+العرض|عرض\s+محدود|خصم\s+\d|مُموَّل|ممول|(?:AED|درهم)\s*\d)\b"
+    r"|^\s*[-−–]?\d[\d,\.]*\s*(?:%\s*(?:off|خصم)?|AED|Dhs?|درهم|د\.إ\.?)?\s*$",
     re.I,
 )
 _COND_RE = re.compile(
@@ -428,6 +440,13 @@ def is_amazon_seller_name(name: str) -> bool:
     return bool(_AMAZON_SELLER_RE.search(name or ""))
 
 
+def with_affiliate(url: str, tag: str) -> str:
+    if not tag:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}tag={tag}"
+
+
 def parse_price(s: str | float | int | None) -> float | None:
     if s is None or s == "":
         return None
@@ -441,7 +460,6 @@ def parse_price(s: str | float | int | None) -> float | None:
     if "," in raw_num and "." not in raw_num:
         parts = raw_num.split(",")
         if len(parts) >= 2 and 1 <= len(parts[-1]) <= 2:
-            # Handle comma-as-decimal (e.g. "25,00" -> "25.00", "132,53" -> "132.53", "44,2" -> "44.2")
             raw_num = "".join(parts[:-1]) + "." + parts[-1]
         else:
             raw_num = raw_num.replace(",", "")
@@ -621,6 +639,13 @@ def recompute_savings(d: Deal) -> None:
         d.bank_label, d.bank_savings_aed, d.bank_price_after, d.bank_min_spend = lbl, b_save, b_after, b_min
 
 
+def _looks_like_review_count(price_val: float, reviews_count: int | None) -> bool:
+    if not reviews_count or reviews_count < 100:
+        return False
+    tol = max(25.0, reviews_count * 0.015)
+    return abs(price_val - float(reviews_count)) <= tol
+
+
 def apply_snapshot_stats(d: Deal, snap: dict, cfg: Config, now: float) -> None:
     d.last_price = None
     d.last_price_ts = None
@@ -640,10 +665,17 @@ def apply_snapshot_stats(d: Deal, snap: dict, cfg: Config, now: float) -> None:
     rows_yr = snap.get("rows_yr") or []
     if d.price is not None and d.price > 0 and rows_yr:
         ceiling = d.price * cfg.max_plunge_ratio
-        sane_rows = [(ts, p) for (ts, p) in rows_yr if p > 0 and p <= ceiling]
-        outlier_prices = [p for (_, p) in rows_yr if p > ceiling]
-        if outlier_prices:
-            d.skipped_outlier_price = max(outlier_prices)
+        sane_rows = [
+            (ts, p)
+            for (ts, p) in rows_yr
+            if 0 < p <= ceiling and not _looks_like_review_count(p, d.reviews_count)
+        ]
+        bad_prices = [
+            p for (_, p) in rows_yr
+            if p > ceiling or _looks_like_review_count(p, d.reviews_count)
+        ]
+        if bad_prices:
+            d.skipped_outlier_price = max(bad_prices)
 
         if sane_rows:
             last_ts, last_p = sane_rows[0]
@@ -667,7 +699,6 @@ def apply_snapshot_stats(d: Deal, snap: dict, cfg: Config, now: float) -> None:
             if d.year_min and len(vyr) >= 2 and d.price < d.year_min * 0.995:
                 d.is_all_time_low = True
 
-            # Corroboration requirement: prevent a single corrupted DB row from triggering an instant plunge alert
             corroborated = (len(vyr) >= 2) or (d.old_price is not None and d.old_price >= d.price * 1.4)
             if corroborated and d.price >= cfg.min_price_aed:
                 if (d.instant_drop_pct or 0) >= cfg.min_db_plunge_pct and last_p >= 60:
@@ -707,7 +738,10 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
     price = parse_price(raw.get("price"))
     old_price = parse_price(raw.get("old_price"))
     if price is None:
-        nums = prices_in_text(text)
+        price_text = "\n".join(
+            ln for ln in raw_text.splitlines() if not _PRICE_NOISE_LINE_RE.search(ln)
+        )
+        nums = prices_in_text(price_text)
         if nums:
             price = nums[0]
             higher = [n for n in nums[1:] if n > price * 1.05]
@@ -739,8 +773,12 @@ def parse_card(raw: dict, target: Target) -> Deal | None:
     seller_name = "Amazon Warehouse" if target.kind == "warehouse" else ("Amazon.ae" if _SOLD_BY_AMAZON_CARD_RE.search(raw_text) else "")
     sold_by_amz = True if (target.kind == "warehouse" or _SOLD_BY_AMAZON_CARD_RE.search(raw_text)) else (False if _OTHER_SELLER_CARD_RE.search(raw_text) else None)
 
+    key = deal_key(url)
+    if target.kind == "warehouse":
+        key = f"{key}{WAREHOUSE_KEY_SUFFIX}"
+
     d = Deal(
-        key=deal_key(url),
+        key=key,
         source=target.name,
         kind=target.kind,
         category=target.category,
@@ -788,7 +826,8 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 
 
 class Store:
-    def __init__(self, path: str):
+    def __init__(self, path: str, read_only: bool = False):
+        self.read_only = read_only
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
@@ -816,6 +855,8 @@ class Store:
         }
 
     def record_price(self, d: Deal, now: float) -> None:
+        if self.read_only:
+            return
         self.db.execute(
             """INSERT INTO products(key,title,source,url,first_seen,last_seen,seller_name)
                VALUES(?,?,?,?,?,?,?)
@@ -832,9 +873,13 @@ class Store:
             self.db.execute("INSERT INTO prices(key,ts,price) VALUES(?,?,?)", (d.key, now, d.price))
 
     def mark_reviewed(self, key: str, price: float | None, now: float) -> None:
+        if self.read_only:
+            return
         self.db.execute("UPDATE products SET last_review_ts=?, last_review_price=? WHERE key=?", (now, price, key))
 
     def mark_alerted(self, key: str, price: float | None, now: float) -> None:
+        if self.read_only:
+            return
         self.db.execute(
             "UPDATE products SET last_review_ts=?, last_review_price=?, last_alert_ts=?, last_alert_price=? WHERE key=?",
             (now, price, now, price, key),
@@ -845,6 +890,8 @@ class Store:
         return row if (row and (now - float(row["ts"])) <= ttl_hours * 3600) else None
 
     def market_cache_set(self, key: str, now: float, store_name: str, market_price: float | None, confidence: str, note: str) -> None:
+        if self.read_only:
+            return
         self.db.execute(
             """INSERT INTO market_cache(key,ts,store_name,market_price,confidence,note)
                VALUES(?,?,?,?,?,?)
@@ -855,7 +902,8 @@ class Store:
         )
 
     def purge_corrupt_outliers(self, ratio_threshold: float = 8.0) -> int:
-        """Delete corrupted price spikes (>8x product min price) from `prices` table."""
+        if self.read_only:
+            return 0
         keys = self.db.execute(
             "SELECT key, MIN(price) AS min_p, MAX(price) AS max_p, COUNT(*) AS cnt FROM prices WHERE price > 0 GROUP BY key HAVING cnt >= 2"
         ).fetchall()
@@ -863,7 +911,7 @@ class Store:
         for row in keys:
             min_p = float(row["min_p"])
             max_p = float(row["max_p"])
-            if min_p < 10.0 or max_p <= min_p * ratio_threshold:
+            if min_p < 5.0 or max_p <= min_p * ratio_threshold:
                 continue
             cutoff = min_p * ratio_threshold
             cur = self.db.execute("DELETE FROM prices WHERE key=? AND price > ?", (row["key"], cutoff))
@@ -908,9 +956,9 @@ def should_review_mega(prev, d: Deal, now: float, cfg: Config) -> bool:
     if prev is None:
         return True
     curr_p = d.effective_price if d.effective_price is not None else d.price
-    if prev["last_alert_ts"] is not None:
+    if prev["last_alert_ts"] is not None and prev["last_alert_price"] is not None:
         ap = prev["last_alert_price"]
-        return bool(curr_p and ap and curr_p <= ap * (1 - cfg.redrop_pct / 100))
+        return bool(curr_p and curr_p <= ap * (1 - cfg.redrop_pct / 100))
     if prev["last_review_ts"] is not None:
         rp = prev["last_review_price"]
         if curr_p and rp and curr_p <= rp * (1 - cfg.redrop_pct / 100):
@@ -966,7 +1014,13 @@ def _extract_json_obj(text: str | None) -> dict | None:
 
 
 def load_local_competitors(exclude_db: str, now: float) -> list[dict]:
-    excluded = {os.path.abspath(exclude_db), os.path.abspath("deals.db"), os.path.abspath("deals_now.db"), os.path.abspath("deals_eg.db")}
+    excluded = {
+        os.path.abspath(exclude_db),
+        os.path.abspath("deals.db"),
+        os.path.abspath("deals_now.db"),
+        os.path.abspath("deals_eg.db"),
+        os.path.abspath("deals_under50.db"),
+    }
     entries: list[dict] = []
     cutoff = now - 14 * 86400
     for db_file in sorted(glob.glob("*.db")):
@@ -1083,11 +1137,10 @@ Respond ONLY with JSON:
                 nt = clean_text(str(data.get("note") or ""))[:90]
                 if mp and mp > 0:
                     self._apply(d, st, mp, nt)
-                    if not self.cfg.dry_run:
-                        self.store.market_cache_set(d.key, now, st, mp if d.market_price else None, "high" if d.market_price else "low", nt)
-                elif not self.cfg.dry_run:
+                    self.store.market_cache_set(d.key, now, st, mp if d.market_price else None, "high" if d.market_price else "low", nt)
+                else:
                     self.store.market_cache_set(d.key, now, "", None, "none", "")
-            elif not self.cfg.dry_run:
+            else:
                 self.store.market_cache_set(d.key, now, "", None, "none", "")
             time.sleep(0.45)
         except Exception as e:
@@ -1144,7 +1197,11 @@ els => els.map(e => {
   const h2 = e.querySelector('h2');
   const h2Link = h2 ? (h2.querySelector('a') || h2.closest('a')) : null;
   const a = h2Link || e.querySelector('a[data-testid="product-card-link"], a[href*="/dp/"], a[href*="/gp/product/"]');
-  const priceEl = e.querySelector('.a-price:not(.a-text-price) .a-offscreen');
+  const rangeEls = Array.from(e.querySelectorAll('.a-price-range .a-price .a-offscreen'));
+  const priceEl =
+    rangeEls[0] ||
+    e.querySelector('.a-price:not(.a-text-price) .a-offscreen') ||
+    e.querySelector('.p13n-sc-price, [class*="p13n-sc-price"]');
   const oldEl = e.querySelector('.a-price.a-text-price .a-offscreen, .a-text-price .a-offscreen');
   const img = e.querySelector('img');
   const fullTitleEl =
@@ -1155,7 +1212,7 @@ els => els.map(e => {
     e.querySelector('h2 span') ||
     e.querySelector('h2');
   const ratingEl = e.querySelector('.a-icon-star-small .a-icon-alt, .a-icon-star .a-icon-alt');
-  const reviewsEl = e.querySelector('a[href*="#customerReviews"] span, span.s-underline-text');
+  const reviewsEl = e.querySelector('a[href*="#customerReviews"] span, span.s-underline-text, a[href*="/product-reviews/"] span.a-size-small');
   const couponEl = e.querySelector('.s-coupon-unclipped, .s-coupon-highlight-color, span.couponLabelText, label[id^="couponText"]');
   const isSponsored = Boolean(e.classList.contains('AdHolder') || e.querySelector('.puis-sponsored-label-text, [data-component-type="sp-sponsored-result"]'));
   return {
@@ -1202,7 +1259,7 @@ JS_EXTRACT_DETAILS = r"""
     });
   }
   const avail = txt('#availability') || txt('#outOfStock');
-  const outOfStock = /currently unavailable|temporarily out of stock|غير متوفر حالياً|نفد المخزون/i.test(avail);
+  const outOfStock = /currently unavailable|temporarily out of stock|غير متوفر|نفد المخزون/i.test(avail);
   const rEl = document.querySelector('#acrPopover');
   const ratingText = rEl ? (rEl.getAttribute('title') || rEl.innerText || '') : txt('span[data-hook="rating-out-of-text"]');
   const reviewsText = txt('#acrCustomerReviewText');
@@ -1229,7 +1286,7 @@ JS_EXTRACT_DETAILS = r"""
 
   const variants = [];
   const seenVar = new Set();
-  const pRe = /(?:AED|Dhs?\.?|د\.إ\.?|درهم)\s*(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s*(?:AED|Dhs?\b|درهم)/i;
+  const pRe = /(?:AED|Dhs?\.?|د\.إ\.?|درهم)[ \t]*(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)[ \t]*(?:AED|Dhs?\b|درهم)/i;
   document.querySelectorAll('#inline-twister-row-size_name li, #variation_size_name li, li[id^="size_name_"], .swatchAvailable, .swatchSelect').forEach(li => {
     const cls = (li.className || '').toLowerCase();
     if (cls.includes('unavailable') || li.getAttribute('aria-disabled') === 'true') return;
@@ -1395,6 +1452,7 @@ def fetch_target(page, target: Target, cfg: Config, debug_sidebar: bool = False)
 def enrich_deal(page, d: Deal, snap: dict | None, cfg: Config, now: float) -> str:
     if d.enriched:
         return "ok"
+    is_resale = d.kind == "warehouse"
     try:
         resp = page.goto(d.url, timeout=20_000, wait_until="domcontentloaded")
         if resp and resp.status >= 400:
@@ -1403,17 +1461,9 @@ def enrich_deal(page, d: Deal, snap: dict | None, cfg: Config, now: float) -> st
             return "blocked"
         info = page.evaluate(JS_EXTRACT_DETAILS)
 
-        d.in_stock = not bool(info.get("outOfStock"))
         rt = clean_text(info.get("title"))
         if rt and not is_noise_title(rt):
             d.title = rt[:160]
-        seller = clean_text(info.get("seller"))
-        shipped = clean_text(info.get("shippedBy"))
-        if seller:
-            d.seller_name = seller[:80]
-            d.sold_by_amazon = is_amazon_seller_name(seller)
-        if shipped:
-            d.shipped_by = shipped[:60]
 
         r = parse_rating(info.get("ratingText"))
         rv = parse_int(info.get("reviewsText"))
@@ -1421,6 +1471,24 @@ def enrich_deal(page, d: Deal, snap: dict | None, cfg: Config, now: float) -> st
             d.rating = r
         if rv is not None:
             d.reviews_count = rv
+
+        # Keep warehouse used price/seller/condition instead of overwriting with new buybox
+        if is_resale:
+            if snap:
+                apply_snapshot_stats(d, snap, cfg, now)
+            else:
+                recompute_savings(d)
+            d.enriched = True
+            return "ok"
+
+        d.in_stock = not bool(info.get("outOfStock"))
+        seller = clean_text(info.get("seller"))
+        shipped = clean_text(info.get("shippedBy"))
+        if seller:
+            d.seller_name = seller[:80]
+            d.sold_by_amazon = is_amazon_seller_name(seller)
+        if shipped:
+            d.shipped_by = shipped[:60]
 
         p_new = parse_price(info.get("price"))
         p_old = parse_price(info.get("oldPrice"))
@@ -1445,6 +1513,7 @@ def enrich_deal(page, d: Deal, snap: dict | None, cfg: Config, now: float) -> st
             d.old_price = None
             d.discount_pct = None
 
+        # Record cheapest variant separately without polluting parent ASIN price/URL
         parsed_v = []
         for rv_item in info.get("variants") or []:
             vp = parse_price(rv_item.get("price"))
@@ -1458,13 +1527,12 @@ def enrich_deal(page, d: Deal, snap: dict | None, cfg: Config, now: float) -> st
             med_o = round(statistics.median(others), 2)
             if med_o > ch["price"] * 1.25:
                 d.cheapest_variant = ch["label"]
+                d.variant_price = ch["price"]
                 d.variant_sibling_price = med_o
                 d.variant_drop_pct = round((1 - ch["price"] / med_o) * 100, 1)
-                if d.price is None or ch["price"] < d.price:
-                    d.price = ch["price"]
-                    d.in_stock = True
-                    if ch["asin"]:
-                        d.url = f"{BASE_URL}/dp/{ch['asin']}"
+                base_asin = d.key.split(":")[0]
+                if ch["asin"] and ch["asin"] != base_asin:
+                    d.variant_url = f"{BASE_URL}/dp/{ch['asin']}"
 
         if snap:
             apply_snapshot_stats(d, snap, cfg, now)
@@ -1526,6 +1594,7 @@ Rules:
                         "db_drop_pct": d.instant_drop_pct,
                         "db_30d_median_aed": d.hist_median,
                         "cheapest_variant": d.cheapest_variant or None,
+                        "cheapest_variant_price_aed": d.variant_price if d.cheapest_variant else None,
                         "other_sizes_aed": d.variant_sibling_price,
                         "condition": d.condition or None,
                     }.items()
@@ -1630,7 +1699,15 @@ def format_mega_message(d: Deal, v: SkepticVerdict | None, cfg: Config, now: flo
         lines.append(f"💰 سعر أمازون الحالي: <b>AED {final_p:,.2f}</b>")
 
     if d.cheapest_variant and d.variant_sibling_price and d.variant_drop_pct:
-        lines.append(f"📏 المقاس الأرخص: <b>{esc(d.cheapest_variant)}</b> (أرخص بـ {d.variant_drop_pct:g}% من AED {d.variant_sibling_price:,.2f})")
+        vp = d.variant_price if d.variant_price is not None else final_p
+        v_line = (
+            f"📏 المقاس الأرخص: <b>{esc(d.cheapest_variant)}</b> بسعر <b>AED {vp:,.2f}</b> "
+            f"(أرخص بـ {d.variant_drop_pct:g}% من AED {d.variant_sibling_price:,.2f})"
+        )
+        if d.variant_url:
+            v_link = with_affiliate(d.variant_url, cfg.affiliate_tag)
+            v_line += f' — <a href="{esc(v_link, quote=True)}">رابط المقاس</a>'
+        lines.append(v_line)
 
     if d.coupon:
         c_note = f"🎟️ كوبون أمازون: {esc(d.coupon)}"
@@ -1670,13 +1747,15 @@ def format_mega_message(d: Deal, v: SkepticVerdict | None, cfg: Config, now: flo
         lines.append(f"⭐ التقييم: {d.rating:.1f}/5{rev}")
     if d.condition:
         lines.append(f"🔧 الحالة: {esc(d.condition)}")
+    elif d.kind == "warehouse":
+        lines.append("🔧 الحالة: مستعمل (اختر عرض Amazon Warehouse من خيارات الشراء)")
 
     if d.is_db_plunge and d.plunge_reason:
         lines.append(f"⚡ رصد فوري: <b>{esc(d.plunge_reason)}</b>")
     elif v:
         lines.append(f"🤖 ({v.score}/10): {esc(v.reason)}")
 
-    link = f"{d.url}?tag={cfg.affiliate_tag}" if cfg.affiliate_tag else d.url
+    link = with_affiliate(d.url, cfg.affiliate_tag)
     lines += ["", f'🛒 <a href="{esc(link, quote=True)}">⚡ الحق اللقطة فوراً على أمازون</a>']
     return "\n".join(lines)
 
@@ -1717,14 +1796,8 @@ class Telegram:
 # --------------------------------------------------------------------------- #
 # Main Full-Site Orchestrator
 # --------------------------------------------------------------------------- #
-def run(cfg: Config, debug: bool = False, clean_outliers: bool = False) -> int:
-    store = Store(cfg.db_path)
-    if clean_outliers:
-        removed = store.purge_corrupt_outliers(ratio_threshold=8.0)
-        log.info(f"Outlier cleanup finished -> removed {removed} corrupted price rows from {cfg.db_path}.")
-        store.close()
-        return 0
-
+def run(cfg: Config, debug: bool = False) -> int:
+    store = Store(cfg.db_path, read_only=cfg.dry_run)
     tg = Telegram(cfg)
     ai_client = genai.Client(api_key=cfg.gemini_api_key)
     start_now = time.time()
@@ -1817,9 +1890,8 @@ def run(cfg: Config, debug: bool = False, clean_outliers: bool = False) -> int:
                                         f"(Amazon AED {fp_show:.2f} vs {d.market_store} AED {d.market_price or 0:.2f})"
                                     )
                                     handled_keys.add(d.key)
-                                    if not cfg.dry_run:
-                                        store.mark_reviewed(d.key, fp_show, time.time())
-                                        store.commit()
+                                    store.mark_reviewed(d.key, fp_show, time.time())
+                                    store.commit()
                                     continue
                                 if tg.send(d, None, time.time()):
                                     sent_plunge += 1
@@ -1828,9 +1900,8 @@ def run(cfg: Config, debug: bool = False, clean_outliers: bool = False) -> int:
                                         f"INSTANT PLUNGE SENT -> {d.key} | AED {fp_show:,.2f} "
                                         f"(was {d.last_price or 0:,.2f}) | {d.title[:60]}"
                                     )
-                                    if not cfg.dry_run:
-                                        store.mark_alerted(d.key, fp_show, time.time())
-                                        store.commit()
+                                    store.mark_alerted(d.key, fp_show, time.time())
+                                    store.commit()
                                     time.sleep(0.8)
                                     continue
                         candidates.append(d)
@@ -1899,23 +1970,20 @@ def run(cfg: Config, debug: bool = False, clean_outliers: bool = False) -> int:
                     f"Market Shield KILLED deal {d.key} "
                     f"(Amazon AED {fp_show:.2f} vs {d.market_store} AED {d.market_price or 0:.2f})"
                 )
-                if not cfg.dry_run:
-                    store.mark_reviewed(d.key, fp_show, now)
+                store.mark_reviewed(d.key, fp_show, now)
                 continue
             if tg.send(d, v, now):
                 sent_mega += 1
                 handled_keys.add(d.key)
                 log.info(f"MEGA DEAL SENT -> {d.key} | {v.score}/10 | AED {fp_show:,.2f} | {d.title[:60]}")
-                if not cfg.dry_run:
-                    store.mark_alerted(d.key, fp_show, now)
-                    store.commit()
+                store.mark_alerted(d.key, fp_show, now)
+                store.commit()
             time.sleep(1.0)
 
-        if not cfg.dry_run:
-            for d in ai_pool:
-                if d.id in reviewed_ids and d.key not in handled_keys and (d.key not in approved_keys or d.market_rejected):
-                    store.mark_reviewed(d.key, d.effective_price or d.price, now)
-            store.commit()
+        for d in ai_pool:
+            if d.id in reviewed_ids and d.key not in handled_keys and (d.key not in approved_keys or d.market_rejected):
+                store.mark_reviewed(d.key, d.effective_price or d.price, now)
+        store.commit()
 
         log.info(f"Done: {sent_plunge} instant plunges, {sent_mega} verified mega deals sent | {market_verifier.rejected_fake} fake deals killed by Market Shield")
         return 0
@@ -1926,9 +1994,9 @@ def run(cfg: Config, debug: bool = False, clean_outliers: bool = False) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Amazon.ae Full-Site Mega-Discount Sniper")
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="print alerts without sending or writing DB")
     ap.add_argument("--debug", action="store_true")
-    ap.add_argument("--clean-outliers", action="store_true", help="Purge corrupted >8x price spikes from deals.db and exit")
+    ap.add_argument("--clean-outliers", action="store_true", help="purge corrupted >8x price spikes from deals.db and exit")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.clean_outliers:
