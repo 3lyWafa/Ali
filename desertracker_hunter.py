@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """
-DeserTracker UAE Deals Hunter (Full Product-Page Enrichment Edition)
-====================================================================
-Monitors https://www.desertracker.com/ using SeleniumBase UC Mode,
-crawls all pages / load-more batches, tracks deals in SQLite
-(`desertracker_deals.db`), opens the product detail page ONLY for new
-or price-changed deals to extract full details (store, stock, Like New
-offer, other-platform price comparisons, direct Buy link), and sends
-rich Telegram alerts.
+DeserTracker UAE Smart Deal Hunter (UC Mode + CDP IIFE-Safe Enrichment + Full Details)
+======================================================================================
+- Fixes `SyntaxError: Illegal return statement` in SeleniumBase CDP Mode by wrapping all
+  JS payloads in `JSON.stringify((() => { ... })())`.
+- Scans Homepage + `/prices` (configurable via `SCAN_PRICES_PAGE`) so results aren't
+  capped at the 8 homepage cards.
+- Enriches every new / price-changed deal from its `/p/...` product page:
+  cross-store UAE prices, promo codes, resale/savings metrics, price history stats,
+  product notes, high-res image, and outbound merchant link.
+- Auto-migrates existing URLs/prices from any prior table in `desertracker_deals.db`
+  so already-sent items are not duplicated.
 
 Usage:
     python desertracker_hunter.py
     python desertracker_hunter.py --dry-run
-    python desertracker_hunter.py --debug
+    python desertracker_hunter.py --force-url "https://www.desertracker.com/p/..."
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import html
+import json
 import logging
 import os
 import random
@@ -34,7 +37,7 @@ from seleniumbase import SB
 
 log = logging.getLogger("desertracker-hunter")
 
-BASE_URL = "https://www.desertracker.com/"
+BASE_URL = "https://www.desertracker.com"
 
 
 # --------------------------------------------------------------------------- #
@@ -44,26 +47,29 @@ BASE_URL = "https://www.desertracker.com/"
 class Config:
     telegram_token: str
     telegram_chat_id: str
-    target_url: str = BASE_URL
-    db_path: str = "desertracker_deals.db"
+    target_url: str = f"{BASE_URL}/"
+    scan_prices_page: bool = True
     notify_on_price_increase: bool = True
     seed_on_first_run: bool = False
-    enrich_details: bool = True       # فتح صفحة المنتج لجمع كل التفاصيل قبل الإرسال
     max_scrolls: int = 15
-    max_pages: int = 20
-    max_alerts_per_run: int = 0       # 0 = بدون حد (إرسال كل العروض الجديدة)
+    max_pages: int = 3
+    min_change_aed: float = 1.0
+    max_alerts_per_run: int = 25
+    enrich_details: bool = True
+    use_xvfb: bool = True
+    debug_mode: bool = False
+    db_path: str = "desertracker_deals.db"
     page_retries: int = 2
     dry_run: bool = False
-    debug: bool = False
+    force_url: str = ""
 
     @classmethod
-    def from_env(cls, dry_run: bool = False, debug: bool = False) -> "Config":
-        def req(name: str, *fallbacks: str) -> str:
-            for key in (name, *fallbacks):
-                val = os.environ.get(key, "").strip()
-                if val:
-                    return val
-            raise SystemExit(f"Missing required environment variable: {name}")
+    def from_env(cls, dry_run: bool = False, force_url: str = "") -> "Config":
+        def req(name: str) -> str:
+            val = os.environ.get(name, "").strip()
+            if not val:
+                raise SystemExit(f"Missing required environment variable: {name}")
+            return val
 
         def num(name: str, default, cast=int):
             raw = os.environ.get(name)
@@ -81,100 +87,179 @@ class Config:
             return raw.strip().lower() in ("1", "true", "yes", "on")
 
         dry = dry_run or flag("DRY_RUN", False)
-        dbg = debug or flag("DEBUG_MODE", False)
-
-        chat_id = (
-            os.environ.get("TELEGRAM_CHAT_ID_DESERTRACKER", "").strip()
-            or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-        )
-        if not dry and not chat_id:
-            raise SystemExit(
-                "Missing required environment variable: TELEGRAM_CHAT_ID_DESERTRACKER or TELEGRAM_CHAT_ID"
-            )
-
-        token = (
-            (os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
-            if dry
-            else req("TELEGRAM_TOKEN", "TELEGRAM_BOT_TOKEN")
-        )
-
+        default_xvfb = sys.platform.startswith("linux")
         return cls(
-            telegram_token=token,
-            telegram_chat_id=chat_id,
-            target_url=os.environ.get("DESERTRACKER_URL", BASE_URL).strip() or BASE_URL,
-            db_path=os.environ.get("DESERTRACKER_DB_PATH") or os.environ.get("DB_PATH") or "desertracker_deals.db",
+            telegram_token=os.environ.get("TELEGRAM_TOKEN", "") if dry else req("TELEGRAM_TOKEN"),
+            telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "") if dry else req("TELEGRAM_CHAT_ID"),
+            target_url=os.environ.get("TARGET_URL", "").strip() or f"{BASE_URL}/",
+            scan_prices_page=flag("SCAN_PRICES_PAGE", True),
             notify_on_price_increase=flag("NOTIFY_ON_PRICE_INCREASE", True),
             seed_on_first_run=flag("SEED_ON_FIRST_RUN", False),
-            enrich_details=flag("ENRICH_DETAILS", True),
             max_scrolls=num("MAX_SCROLLS", 15, int),
-            max_pages=num("MAX_PAGES", 20, int),
-            max_alerts_per_run=num("MAX_ALERTS_PER_RUN", 0, int),
+            max_pages=num("MAX_PAGES", 3, int),
+            min_change_aed=num("MIN_CHANGE_AED", 1.0, float),
+            max_alerts_per_run=num("MAX_ALERTS_PER_RUN", 25, int),
+            enrich_details=flag("ENRICH_DETAILS", True),
+            use_xvfb=flag("USE_XVFB", default_xvfb),
+            debug_mode=flag("DEBUG_MODE", False),
+            db_path=os.environ.get("DB_PATH", "").strip() or "desertracker_deals.db",
             page_retries=num("PAGE_RETRIES", 2, int),
             dry_run=dry,
-            debug=dbg,
+            force_url=force_url.strip(),
         )
 
 
 @dataclass
-class PlatformOffer:
+class StoreOffer:
     store: str
     price: float
-    checked: str = ""
     url: str = ""
+    note: str = ""
 
 
 @dataclass
 class Deal:
     key: str
+    url: str
     title: str
-    store: str
-    price: float
-    low_price: float | None = None
-    high_price: float | None = None
-    badge: str = ""
-    url: str = BASE_URL
+    price: float | None
+    old_price: float | None = None
+    discount_pct: float | None = None
+    store: str = ""
     image: str = ""
-    # حقول إضافية من صفحة المنتج الداخلية
-    tracked_by: str = ""
-    price_checked: str = ""
-    stock_status: str = ""          # "in_stock" | "out_of_stock" | ""
-    like_new_price: float | None = None
-    like_new_note: str = ""
-    like_new_url: str = ""
-    other_platforms: list[PlatformOffer] = field(default_factory=list)
-    compare_url: str = ""
+    badge: str = ""
+    # Enriched fields from /p/... product page
     buy_url: str = ""
-    buy_label: str = ""
+    store_offers: list[StoreOffer] = field(default_factory=list)
+    promo_codes: list[str] = field(default_factory=list)
+    resale_lines: list[str] = field(default_factory=list)
+    price_stats: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     enriched: bool = False
+    # DB comparison state
+    alert_kind: str = ""           # "new" | "drop" | "increase" | "forced"
+    prev_price: float | None = None
+    min_price: float | None = None
+    max_price: float | None = None
 
 
 # --------------------------------------------------------------------------- #
-# SQLite Store (`desertracker_deals.db`)
+# Parsing Helpers
+# --------------------------------------------------------------------------- #
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\ufeff\xa0]")
+_NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_TEXT_PRICE_RE = re.compile(
+    r"(?:AED|Dhs?\.?|د\.إ\.?|درهم)[ \t]*(?P<a>\d[\d,]*(?:\.\d+)?)"
+    r"|(?P<b>\d[\d,]*(?:\.\d+)?)[ \t]*(?:AED|Dhs?\b|درهم)",
+    re.I,
+)
+_PCT_RE = re.compile(r"(?:[-−–]\s*(\d{1,2})\s*%|(\d{1,2})\s*%\s*(?:off|save|cheaper|خصم))", re.I)
+_PROMO_CODE_RE = re.compile(r"\b[A-Z0-9]{4,14}\b")
+
+_KNOWN_STORES = (
+    "Amazon.ae", "Amazon", "Noon", "Carrefour", "Sharaf DG", "Jumbo", "Virgin Megastore",
+    "Emax", "Lulu", "LuLu", "Namshi", "SHEIN", "iHerb", "Microless", "Geekay", "FirstCry",
+    "Mumzworld", "Eyewa", "Sephora", "Max Fashion", "H&M", "6thStreet", "Ounass",
+    "Sun & Sand Sports", "Nike", "Adidas", "Apple", "Samsung", "Dyson", "IKEA",
+    "Bath & Body Works", "Centrepoint", "Home Centre", "Home Box", "Trendyol",
+)
+
+
+def clean_text(s: str | None) -> str:
+    return re.sub(r"\s+", " ", _CTRL_RE.sub(" ", s or "")).strip()
+
+
+def canonical_product_url(href: str | None) -> str:
+    if not href:
+        return ""
+    full = href if href.startswith("http") else urljoin(BASE_URL, href)
+    p = urlparse(full)
+    if "desertracker.com" not in p.netloc.lower():
+        return ""
+    path = p.path.rstrip("/")
+    if not path.startswith("/p/"):
+        return ""
+    return f"{BASE_URL}{path}"
+
+
+def deal_key(url: str) -> str:
+    p = urlparse(url)
+    return p.path.rstrip("/").lower() or url.split("?")[0].rstrip("/").lower()
+
+
+def parse_price(s: str | float | int | None) -> float | None:
+    if s is None or s == "":
+        return None
+    if isinstance(s, (int, float)):
+        return float(s) if s > 0 else None
+    cleaned = _CTRL_RE.sub(" ", str(s)).translate(_AR_DIGITS)
+    m = _NUM_RE.search(cleaned)
+    if not m:
+        return None
+    raw_num = m.group()
+    if "," in raw_num and "." not in raw_num:
+        parts = raw_num.split(",")
+        if len(parts) >= 2 and 1 <= len(parts[-1]) <= 2:
+            raw_num = "".join(parts[:-1]) + "." + parts[-1]
+        else:
+            raw_num = raw_num.replace(",", "")
+    else:
+        raw_num = raw_num.replace(",", "")
+    try:
+        val = float(raw_num)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def extract_prices_in_line(line: str) -> list[float]:
+    out: list[float] = []
+    cleaned = _CTRL_RE.sub(" ", line or "").translate(_AR_DIGITS)
+    for m in _TEXT_PRICE_RE.finditer(cleaned):
+        val = parse_price(m.group("a") or m.group("b"))
+        if val:
+            out.append(val)
+    return out
+
+
+def detect_store_in_text(text: str) -> str:
+    low = (text or "").lower()
+    for st in _KNOWN_STORES:
+        if st.lower() in low:
+            return st
+    return ""
+
+
+# --------------------------------------------------------------------------- #
+# SQLite Store (with Automatic Legacy Table Migration)
 # --------------------------------------------------------------------------- #
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS products (
+CREATE TABLE IF NOT EXISTS dt_deals (
     key TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT,
     store TEXT,
-    url TEXT,
-    image TEXT,
-    current_price REAL NOT NULL,
-    low_price REAL,
-    high_price REAL,
-    badge TEXT,
-    first_seen REAL NOT NULL,
-    last_seen REAL NOT NULL,
+    last_price REAL,
+    min_price REAL,
+    max_price REAL,
+    old_price REAL,
+    first_seen REAL,
+    last_seen REAL,
     last_alert_ts REAL,
     last_alert_price REAL,
-    buy_url TEXT,
-    like_new_price REAL
+    enriched_ok INTEGER DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS prices (
+CREATE TABLE IF NOT EXISTS dt_prices (
     key TEXT NOT NULL,
     ts REAL NOT NULL,
     price REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_dt_prices_key_ts ON prices(key, ts);
+CREATE INDEX IF NOT EXISTS idx_dt_prices_key_ts ON dt_prices(key, ts);
+CREATE TABLE IF NOT EXISTS dt_meta (
+    k TEXT PRIMARY KEY,
+    v TEXT
+);
 """
 
 
@@ -184,15 +269,7 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        self._migrate()
         self.db.commit()
-
-    def _migrate(self) -> None:
-        cols = {row["name"] for row in self.db.execute("PRAGMA table_info(products)").fetchall()}
-        if "buy_url" not in cols:
-            self.db.execute("ALTER TABLE products ADD COLUMN buy_url TEXT")
-        if "like_new_price" not in cols:
-            self.db.execute("ALTER TABLE products ADD COLUMN like_new_price REAL")
 
     def commit(self) -> None:
         if not self.read_only:
@@ -201,709 +278,705 @@ class Store:
     def close(self) -> None:
         self.db.close()
 
-    def is_empty(self) -> bool:
-        row = self.db.execute("SELECT COUNT(*) AS cnt FROM products").fetchone()
-        return int(row["cnt"]) == 0
+    def count_deals(self) -> int:
+        row = self.db.execute("SELECT COUNT(*) AS c FROM dt_deals").fetchone()
+        return int(row["c"]) if row else 0
 
     def get(self, key: str):
-        return self.db.execute("SELECT * FROM products WHERE key=?", (key,)).fetchone()
+        return self.db.execute("SELECT * FROM dt_deals WHERE key=?", (key,)).fetchone()
 
-    def record_seen(self, d: Deal, now: float) -> None:
+    def meta_get(self, k: str) -> str | None:
+        row = self.db.execute("SELECT v FROM dt_meta WHERE k=?", (k,)).fetchone()
+        return row["v"] if row else None
+
+    def meta_set(self, k: str, v) -> None:
         if self.read_only:
             return
         self.db.execute(
-            """
-            INSERT INTO products(
-                key, title, store, url, image, current_price,
-                low_price, high_price, badge, first_seen, last_seen,
-                buy_url, like_new_price
+            "INSERT INTO dt_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (k, str(v)),
+        )
+
+    def migrate_existing_tables(self, now: float) -> int:
+        """One-time import from any pre-existing table in desertracker_deals.db to prevent duplicate alerts."""
+        if self.meta_get("legacy_migrated") == "1":
+            return 0
+        tables = [
+            r["name"]
+            for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            if r["name"] not in ("dt_deals", "dt_prices", "dt_meta", "sqlite_sequence")
+        ]
+        imported = 0
+        for tbl in tables:
+            try:
+                cols = {r["name"] for r in self.db.execute(f'PRAGMA table_info("{tbl}")').fetchall()}
+                url_col = next((c for c in ("url", "product_url", "link", "href", "key", "slug") if c in cols), None)
+                price_col = next((c for c in ("last_price", "price", "current_price", "last_alert_price") if c in cols), None)
+                title_col = next((c for c in ("title", "name") if c in cols), None)
+                if not url_col or not price_col:
+                    continue
+                sel_title = f'"{title_col}"' if title_col else "''"
+                rows = self.db.execute(f'SELECT "{url_col}" AS u, "{price_col}" AS p, {sel_title} AS t FROM "{tbl}"').fetchall()
+                for r in rows:
+                    raw_u = str(r["u"] or "").strip()
+                    p_val = parse_price(r["p"])
+                    if not raw_u:
+                        continue
+                    url = canonical_product_url(raw_u) or (f"{BASE_URL}{raw_u}" if raw_u.startswith("/p/") else raw_u)
+                    k = deal_key(url)
+                    if not self.read_only:
+                        cur = self.db.execute(
+                            """INSERT OR IGNORE INTO dt_deals
+                               (key, url, title, last_price, min_price, max_price, first_seen, last_seen, last_alert_ts, last_alert_price)
+                               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (k, url, clean_text(str(r["t"] or ""))[:180], p_val, p_val, p_val, now, now, now, p_val),
+                        )
+                        if cur.rowcount > 0:
+                            imported += 1
+            except Exception as e:
+                log.debug(f"Skipped legacy table {tbl}: {e}")
+        if not self.read_only:
+            self.meta_set("legacy_migrated", "1")
+            self.db.commit()
+        if imported:
+            log.info(f"Migrated {imported} existing deal records from legacy table(s) in DB.")
+        return imported
+
+    def upsert_deal(self, d: Deal, now: float, alerted: bool = False) -> None:
+        if self.read_only:
+            return
+        prev = self.get(d.key)
+        p = d.price
+        if prev is None:
+            min_p = p
+            max_p = p
+            alert_ts = now if alerted else None
+            alert_p = p if alerted else None
+            self.db.execute(
+                """INSERT INTO dt_deals
+                   (key, url, title, store, last_price, min_price, max_price, old_price,
+                    first_seen, last_seen, last_alert_ts, last_alert_price, enriched_ok)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (d.key, d.url, d.title, d.store, p, min_p, max_p, d.old_price,
+                 now, now, alert_ts, alert_p, 1 if d.enriched else 0),
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET
-                title=excluded.title,
-                store=COALESCE(NULLIF(excluded.store, ''), products.store),
-                url=excluded.url,
-                image=COALESCE(NULLIF(excluded.image, ''), products.image),
-                current_price=excluded.current_price,
-                low_price=COALESCE(excluded.low_price, products.low_price),
-                high_price=COALESCE(excluded.high_price, products.high_price),
-                badge=COALESCE(NULLIF(excluded.badge, ''), products.badge),
-                last_seen=excluded.last_seen,
-                buy_url=COALESCE(NULLIF(excluded.buy_url, ''), products.buy_url),
-                like_new_price=COALESCE(excluded.like_new_price, products.like_new_price)
-            """,
-            (
-                d.key, d.title, d.store, d.url, d.image, d.price,
-                d.low_price, d.high_price, d.badge, now, now,
-                d.buy_url, d.like_new_price,
-            ),
-        )
-        last = self.db.execute(
-            "SELECT ts, price FROM prices WHERE key=? ORDER BY ts DESC LIMIT 1",
-            (d.key,),
-        ).fetchone()
-        if last is None or abs(float(last["price"]) - d.price) >= 0.01:
-            self.db.execute("INSERT INTO prices(key, ts, price) VALUES(?, ?, ?)", (d.key, now, d.price))
+        else:
+            prev_min = prev["min_price"]
+            prev_max = prev["max_price"]
+            min_p = min(prev_min, p) if (prev_min is not None and p is not None) else (p if p is not None else prev_min)
+            max_p = max(prev_max, p) if (prev_max is not None and p is not None) else (p if p is not None else prev_max)
+            alert_ts = now if alerted else prev["last_alert_ts"]
+            alert_p = p if (alerted and p is not None) else prev["last_alert_price"]
+            self.db.execute(
+                """UPDATE dt_deals SET
+                     url=?, title=COALESCE(NULLIF(?, ''), title), store=COALESCE(NULLIF(?, ''), store),
+                     last_price=COALESCE(?, last_price), min_price=?, max_price=?,
+                     old_price=COALESCE(?, old_price), last_seen=?,
+                     last_alert_ts=?, last_alert_price=?,
+                     enriched_ok=CASE WHEN ?=1 THEN 1 ELSE enriched_ok END
+                   WHERE key=?""",
+                (d.url, d.title, d.store, p, min_p, max_p, d.old_price, now,
+                 alert_ts, alert_p, 1 if d.enriched else 0, d.key),
+            )
 
-    def mark_alerted(self, key: str, price: float, now: float) -> None:
-        if self.read_only:
-            return
-        self.db.execute(
-            "UPDATE products SET last_alert_ts=?, last_alert_price=? WHERE key=?",
-            (now, price, key),
-        )
-
-    def prune(self, now: float, days: int = 180) -> None:
-        if self.read_only:
-            return
-        cutoff = now - days * 86400
-        self.db.execute("DELETE FROM prices WHERE ts < ?", (cutoff,))
-        self.db.execute("DELETE FROM products WHERE last_seen < ?", (cutoff,))
-        self.db.commit()
+        if p is not None:
+            last = self.db.execute(
+                "SELECT ts, price FROM dt_prices WHERE key=? ORDER BY ts DESC LIMIT 1", (d.key,)
+            ).fetchone()
+            if last is None or abs(float(last["price"]) - p) > 0.01 or (now - float(last["ts"])) >= 3600:
+                self.db.execute("INSERT INTO dt_prices(key, ts, price) VALUES(?, ?, ?)", (d.key, now, p))
 
 
 # --------------------------------------------------------------------------- #
-# Parsing & Scraping Helpers
+# CDP / WebDriver Safe JavaScript Bridge (Fixes `Illegal return statement`!)
 # --------------------------------------------------------------------------- #
-def parse_price(val: str | float | int | None) -> float | None:
-    if val is None or val == "":
-        return None
-    if isinstance(val, (int, float)):
-        return round(float(val), 2) if val > 0 else None
-    cleaned = re.sub(r"[^\d.]", "", str(val))
+def eval_js(sb, js_body: str, default=None):
+    """Wrap any JS body containing `return` inside an IIFE + JSON.stringify so it works
+    identically in SeleniumBase CDP Mode (`sb.cdp.evaluate`) and regular WebDriver."""
+    wrapped = f"JSON.stringify((() => {{\n{js_body}\n}})())"
     try:
-        out = round(float(cleaned), 2)
-        return out if out > 0 else None
-    except ValueError:
-        return None
+        if getattr(sb, "cdp", None) is not None:
+            raw = sb.cdp.evaluate(wrapped)
+        else:
+            raw = sb.execute_script(f"return {wrapped};")
+        if raw is None or raw == "" or raw == "undefined":
+            return default
+        if isinstance(raw, str):
+            return json.loads(raw)
+        return raw
+    except Exception as e:
+        raise RuntimeError(str(e)) from e
 
 
-def make_product_key(url: str, store: str, title: str) -> str:
-    if url:
-        parsed = urlparse(url)
-        clean_path = f"{parsed.netloc}{parsed.path}".strip("/").lower()
-        if parsed.path and parsed.path not in ("/", "/deals", "/uae"):
-            return hashlib.sha256(clean_path.encode("utf-8")).hexdigest()[:20]
-    base = f"{(store or '').strip().lower()}|{(title or '').strip().lower()}"
-    return hashlib.sha256(base.encode("utf-8")).hexdigest()[:20]
+def open_url(sb, url: str, first_load: bool = False) -> None:
+    if first_load:
+        try:
+            sb.activate_cdp_mode(url)
+            return
+        except Exception as e:
+            log.warning(f"CDP activation fallback to UC open: {e}")
+            sb.uc_open_with_reconnect(url, 4)
+            return
+
+    if getattr(sb, "cdp", None) is not None:
+        sb.cdp.open(url)
+    else:
+        sb.open(url)
 
 
-def is_product_detail_url(url: str, base_url: str) -> bool:
-    if not url:
-        return False
-    p = urlparse(url)
-    b = urlparse(base_url)
-    if p.netloc.lower() != b.netloc.lower():
-        return False
-    path = (p.path or "").strip("/")
-    return bool(path) and path.lower() not in ("deals", "uae")
+def smart_sleep(sb, sec: float) -> None:
+    if getattr(sb, "cdp", None) is not None:
+        sb.cdp.sleep(sec)
+    else:
+        sb.sleep(sec)
 
 
-JS_EXTRACT_DEALS = r"""
-const results = [];
+def wait_for_aed_content(sb, timeout_s: float = 20.0) -> bool:
+    deadline = time.time() + timeout_s
+    tried_captcha = False
+    while time.time() < deadline:
+        info = eval_js(
+            sb,
+            r"""
+            const title = (document.title || '').toLowerCase();
+            const txt = (document.body && document.body.innerText) ? document.body.innerText : '';
+            const aedCount = (txt.match(/\bAED\b/gi) || []).length;
+            const cf = /just a moment|attention required|checking your browser|cloudflare/i.test(title + ' ' + txt.slice(0, 500));
+            return { aedCount, cf, len: txt.length, title };
+            """,
+            default={},
+        ) or {}
+        if info.get("aedCount", 0) >= 1 and not info.get("cf"):
+            return True
+        if info.get("cf") and not tried_captcha:
+            tried_captcha = True
+            log.info("Cloudflare challenge detected; attempting UC captcha click...")
+            try:
+                if getattr(sb, "cdp", None) is not None:
+                    sb.cdp.gui_click_captcha()
+                else:
+                    sb.uc_gui_click_captcha()
+            except Exception as e:
+                log.debug(f"Captcha click note: {e}")
+        smart_sleep(sb, 1.5)
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# JS Payloads (Always Executed via `eval_js` IIFE Wrapper)
+# --------------------------------------------------------------------------- #
+JS_DEBUG_PAGE_STATS = r"""
+const txt = (document.body && document.body.innerText) ? document.body.innerText : '';
+const aedMentions = (txt.match(/\bAED\b/gi) || []).length;
+const buttons = [];
 const seen = new Set();
-
-const candidates = Array.from(
-    document.querySelectorAll('a, article, div[class*="card"], div[class*="deal"], li, div')
-).reverse();
-
-for (const el of candidates) {
-    const text = (el.innerText || '').trim();
-    if (!text || text.length < 20 || text.length > 750) continue;
-
-    if (/cashback|copy the code|exclusive discount/i.test(text)) continue;
-
-    const priceMatch = text.match(/([\d,]+(?:\.\d{1,2})?)\s*AED/i);
-    if (!priceMatch) continue;
-
-    const imgs = el.querySelectorAll('img');
-    if (imgs.length === 0 || imgs.length > 4) continue;
-
-    const allPrices = text.match(/[\d,]+(?:\.\d{1,2})?\s*AED/gi) || [];
-    if (allPrices.length > 2) continue;
-
-    const lines = text
-        .split('\n')
-        .map(l => l.trim())
-        .filter(Boolean);
-
-    const priceLineIdx = lines.findIndex(l => /[\d,]+(?:\.\d{1,2})?\s*AED/i.test(l));
-    if (priceLineIdx === -1) continue;
-
-    const headerLines = lines.slice(0, priceLineIdx).filter(
-        l => !/^(all deals|90-day lows|like new|filters|biggest drop)$/i.test(l)
-    );
-    if (headerLines.length === 0) continue;
-
-    let store = '';
-    let title = '';
-    if (headerLines.length === 1) {
-        title = headerLines[0];
-    } else {
-        store = headerLines[0];
-        title = headerLines.slice(1).join(' ');
-    }
-
-    if (!title || title.length < 4) continue;
-
-    const lowMatch = text.match(/Low\s*([\d,]+(?:\.\d{1,2})?)/i);
-    const highMatch = text.match(/High\s*([\d,]+(?:\.\d{1,2})?)/i);
-    const badgeLine = lines.find(
-        l => /lowest|drop|off|save|deal/i.test(l) && !/AED/i.test(l)
-    ) || '';
-
-    const anchor = el.tagName.toLowerCase() === 'a'
-        ? el
-        : (el.querySelector('a[href]') || el.closest('a[href]'));
-    const href = anchor ? anchor.getAttribute('href') : '';
-    const img = imgs[0];
-    const imgSrc = img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || '';
-
-    const dedupeKey = `${title.toLowerCase()}|${priceMatch[1]}`;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
-
-    results.push({
-        store,
-        title,
-        price_str: priceMatch[1],
-        low_str: lowMatch ? lowMatch[1] : null,
-        high_str: highMatch ? highMatch[1] : null,
-        badge: badgeLine,
-        href,
-        img_src: imgSrc
-    });
-}
-
-return results;
+document.querySelectorAll('a, button').forEach(el => {
+  const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  if (t.length >= 2 && t.length <= 40 && !seen.has(t)) {
+    seen.add(t);
+    buttons.push(t);
+  }
+});
+return {
+  url: location.href,
+  aedMentions,
+  scrollHeight: document.body ? document.body.scrollHeight : 0,
+  buttons: buttons.slice(0, 25),
+};
 """
 
-JS_EXTRACT_PRODUCT_DETAILS = r"""
-const bodyText = (document.body?.innerText || '').trim();
-const h1 = document.querySelector('h1');
-const title = h1 ? (h1.innerText || '').trim() : '';
+JS_EXTRACT_CARDS = r"""
+const out = [];
+const seen = new Set();
+const links = Array.from(document.querySelectorAll('a[href*="/p/"]'));
 
-// الصورة الرئيسية للمنتج
-let image = '';
-const imgs = Array.from(document.querySelectorAll('main img, article img, img'));
-for (const img of imgs) {
-    const src = img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || '';
-    if (!src || src.startsWith('data:')) continue;
-    if (/logo|icon|favicon|badge|avatar/i.test(src)) continue;
-    const rect = img.getBoundingClientRect();
-    if (rect.width >= 80 && rect.height >= 80) {
-        image = src;
-        break;
+for (const a of links) {
+  const href = a.getAttribute('href') || '';
+  if (!href || !href.includes('/p/')) continue;
+  const normPath = href.split('?')[0].split('#')[0].replace(/\/+$/, '');
+  if (seen.has(normPath)) continue;
+
+  // Walk up to find the nearest card wrapper containing a price + image without swallowing the whole grid
+  let card = a;
+  let bestCard = a;
+  for (let i = 0; i < 6 && card && card.parentElement; i++) {
+    const p = card.parentElement;
+    if (!p || p.tagName === 'BODY' || p.tagName === 'MAIN') break;
+    const pLinks = new Set(Array.from(p.querySelectorAll('a[href*="/p/"]')).map(x => (x.getAttribute('href') || '').split('?')[0]));
+    if (pLinks.size > 1) break;
+    const txt = (p.innerText || '');
+    if (/\bAED\b/i.test(txt)) {
+      bestCard = p;
     }
+    card = p;
+  }
+
+  const text = (bestCard.innerText || a.innerText || '').trim();
+  if (!text || text.length < 6) continue;
+
+  const img = bestCard.querySelector('img') || a.querySelector('img');
+  const heading = bestCard.querySelector('h1, h2, h3, h4, [class*="title"], [class*="name"]');
+  const delEl = bestCard.querySelector('del, s, [class*="line-through"], [class*="old"], [class*="was"]');
+
+  seen.add(normPath);
+  out.push({
+    href,
+    title: heading ? (heading.innerText || heading.textContent || '').trim() : '',
+    img_alt: img ? (img.getAttribute('alt') || '').trim() : '',
+    image: img ? (img.currentSrc || img.getAttribute('src') || '') : '',
+    old_text: delEl ? (delEl.innerText || delEl.textContent || '').trim() : '',
+    text: text.slice(0, 1200),
+  });
 }
-
-// زر الشراء المباشر (Buy on amazon.ae / noon.com / ...)
-let buy_url = '';
-let buy_label = '';
-const allLinks = Array.from(document.querySelectorAll('a[href]'));
-for (const a of allLinks) {
-    const txt = (a.innerText || '').trim().replace(/\s+/g, ' ');
-    if (/^buy\s+on\s+/i.test(txt)) {
-        buy_label = txt;
-        buy_url = a.getAttribute('href') || '';
-        break;
-    }
-}
-
-// اسم المتجر الفعلي (من زر الشراء أو من أعلى الصفحة أو من About this product)
-let store = '';
-if (buy_label) {
-    store = buy_label.replace(/^buy\s+on\s+/i, '').trim();
-}
-if (!store) {
-    const mOn = bodyText.match(/costs\s+[\d,.]+\s*AED\s+on\s+([^\s.,]+(?:\.[^\s.,]+)*)/i);
-    if (mOn) store = mOn[1].trim();
-}
-if (!store) {
-    const mTop = bodyText.match(/([a-z0-9.-]+\.(?:ae|com))\s*\n?\s*(?:\||Tracked\s+by)/i);
-    if (mTop) store = mTop[1].trim();
-}
-
-// عدد المتابعين وتوقيت آخر فحص
-const trackedMatch = bodyText.match(/Tracked\s+by\s+(\d+\s+(?:people|person|users?))/i);
-const tracked_by = trackedMatch ? trackedMatch[1].trim() : '';
-
-const checkedMatch = bodyText.match(/Price\s+checked\s+([^\n]+)/i);
-const price_checked = checkedMatch ? checkedMatch[1].trim() : '';
-
-// حالة التوفر (About this product)
-let stock_status = '';
-if (/and\s+is\s+in\s+stock|\bin\s+stock\b/i.test(bodyText)) {
-    stock_status = 'in_stock';
-} else if (/out\s+of\s+stock|currently\s+unavailable/i.test(bodyText)) {
-    stock_status = 'out_of_stock';
-}
-
-// عرض Like New / Amazon Resale
-let like_new_price = null;
-let like_new_note = '';
-let like_new_url = '';
-const likeNewMatch = bodyText.match(/Like\s+new\s*:\s*([\d,]+(?:\.\d{1,2})?)\s*AED([^\n]*)/i);
-if (likeNewMatch) {
-    like_new_price = likeNewMatch[1];
-    like_new_note = (likeNewMatch[2] || '').replace(/^[,\s-]+/, '').trim();
-}
-for (const a of allLinks) {
-    const txt = (a.innerText || '').trim().replace(/\s+/g, ' ');
-    if (/like[- ]?new\s+offer/i.test(txt)) {
-        like_new_url = a.getAttribute('href') || '';
-        break;
-    }
-}
-
-// قسم مقارنة الأسعار على المنصات الأخرى (Also available on other platforms)
-const other_platforms = [];
-let compare_url = '';
-for (const a of allLinks) {
-    const txt = (a.innerText || '').trim().replace(/\s+/g, ' ');
-    if (/^compare\s+all\b/i.test(txt)) {
-        compare_url = a.getAttribute('href') || '';
-        break;
-    }
-}
-
-const headingEl = Array.from(document.querySelectorAll('h1, h2, h3, h4, div, p')).find(el => {
-    const t = (el.innerText || '').trim();
-    return /^Also\s+available\s+on\s+other\s+platforms$/i.test(t);
-});
-
-if (headingEl) {
-    let section = headingEl.parentElement;
-    for (let depth = 0; depth < 4 && section; depth++) {
-        const st = section.innerText || '';
-        if (/[\d,]+(?:\.\d{1,2})?\s*AED/i.test(st)) break;
-        section = section.parentElement;
-    }
-
-    if (section) {
-        const seenRows = new Set();
-        const rows = Array.from(section.querySelectorAll('a, li, div')).reverse();
-        for (const r of rows) {
-            const rt = (r.innerText || '').trim();
-            if (!rt || rt.length < 10 || rt.length > 260) continue;
-            if (/Also\s+available\s+on\s+other\s+platforms/i.test(rt)) continue;
-
-            const prices = rt.match(/([\d,]+(?:\.\d{1,2})?)\s*AED/gi) || [];
-            if (prices.length !== 1) continue;
-
-            // تخطي الصف الذي يشير للصفحة الحالية نفسها
-            if (/\bThis\s+page\b/i.test(rt)) continue;
-
-            const pm = rt.match(/([\d,]+(?:\.\d{1,2})?)\s*AED/i);
-            if (!pm) continue;
-
-            const rLines = rt.split('\n').map(x => x.trim()).filter(Boolean);
-            const pStore = rLines.find(
-                l => !/AED/i.test(l) && !/^Checked\b/i.test(l) && !/^This\s+page$/i.test(l) && l.length <= 50
-            ) || '';
-            if (!pStore) continue;
-
-            const pChecked = rLines.find(l => /^Checked\b/i.test(l)) || '';
-            const rAnchor = r.tagName.toLowerCase() === 'a'
-                ? r
-                : (r.querySelector('a[href]') || r.closest('a[href]'));
-            const rHref = rAnchor ? (rAnchor.getAttribute('href') || '') : '';
-
-            const rKey = `${pStore.toLowerCase()}|${pm[1]}`;
-            if (seenRows.has(rKey)) continue;
-            seenRows.add(rKey);
-
-            other_platforms.push({
-                store: pStore,
-                price_str: pm[1],
-                checked: pChecked,
-                href: rHref
-            });
-        }
-    }
-}
-
-return {
-    title,
-    image,
-    store,
-    tracked_by,
-    price_checked,
-    stock_status,
-    like_new_price,
-    like_new_note,
-    like_new_url,
-    other_platforms,
-    compare_url,
-    buy_url,
-    buy_label
-};
+return out;
 """
 
 JS_CLICK_LOAD_MORE = r"""
-const btns = Array.from(document.querySelectorAll('button, a[role="button"], a'));
-const target = btns.find(b => {
-    if (b.offsetParent === null || b.disabled) return false;
-    const txt = (b.innerText || '').trim().replace(/\s+/g, ' ');
-    if (!txt || txt.length > 45) return false;
-    return /(load\s+more|show\s+more|view\s+more|see\s+more|more\s+deals)/i.test(txt);
+const candidates = Array.from(document.querySelectorAll('button, a'));
+for (const el of candidates) {
+  const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!txt) continue;
+  if (/^(load more|show more|view more|more deals|next|next page|عرض المزيد)$/.test(txt)) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0 && !el.disabled) {
+      el.scrollIntoView({ block: 'center' });
+      el.click();
+      return { clicked: true, label: txt, href: el.getAttribute('href') || '' };
+    }
+  }
+}
+return { clicked: false };
+"""
+
+JS_ENRICH_PRODUCT = r"""
+const txtClean = s => (s || '').replace(/[\u200e\u200f\u202a-\u202e\ufeff\xa0]/g, ' ').replace(/\s+/g, ' ').trim();
+
+// 1. Title & main image
+const h1 = document.querySelector('h1');
+const title = h1 ? txtClean(h1.innerText || h1.textContent) : '';
+const ogImg = document.querySelector('meta[property="og:image"]')?.getAttribute('content') || '';
+let mainImg = ogImg;
+if (!mainImg) {
+  const imgs = Array.from(document.querySelectorAll('main img, article img, img'));
+  const big = imgs.find(im => (im.naturalWidth || im.width || 0) >= 160 && !(im.src || '').includes('logo'));
+  mainImg = big ? (big.currentSrc || big.src || '') : '';
+}
+
+// 2. Full visible page lines for structured parsing
+const mainRoot = document.querySelector('main') || document.body;
+const rawText = (mainRoot ? mainRoot.innerText : '') || '';
+const lines = rawText.split(/\n+/).map(txtClean).filter(Boolean);
+
+// 3. Strikethrough / old price
+const oldEl = mainRoot ? mainRoot.querySelector('del, s, [class*="line-through"], [class*="was"]') : null;
+const oldText = oldEl ? txtClean(oldEl.innerText || oldEl.textContent) : '';
+
+// 4. Cross-store offers & outbound merchant links
+const offers = [];
+const seenOffer = new Set();
+const merchantLinks = Array.from(document.querySelectorAll('a[href]')).filter(a => {
+  const h = a.getAttribute('href') || '';
+  if (!h || h.startsWith('#') || h.startsWith('javascript:')) return false;
+  if (h.startsWith('/p/') || h.startsWith('/coupons') || h.startsWith('/prices')) return false;
+  const isOut = /^https?:\/\//i.test(h) && !h.includes('desertracker.com');
+  const isGo = /^\/(?:go|out|r|redirect|visit|click)\//i.test(h);
+  return isOut || isGo;
 });
-if (target) {
-    target.scrollIntoView({ behavior: 'instant', block: 'center' });
-    target.click();
-    return (target.innerText || '').trim();
-}
-return '';
-"""
 
-JS_CLICK_NEXT_PAGE = r"""
-const isDisabled = el => (
-    el.disabled ||
-    el.getAttribute('aria-disabled') === 'true' ||
-    /\bdisabled\b/i.test(el.className || '')
-);
-const isVisible = el => el && el.offsetParent !== null && !isDisabled(el);
-
-let target = document.querySelector('a[rel="next"], button[rel="next"], a[aria-label*="next" i], button[aria-label*="next" i]');
-if (!isVisible(target)) {
-    const candidates = Array.from(document.querySelectorAll('a, button'));
-    target = candidates.find(el => {
-        if (!isVisible(el)) return false;
-        const txt = (el.innerText || '').trim().replace(/\s+/g, ' ');
-        return /^(next|next\s+page|›|»|→|>)$/i.test(txt);
-    });
+let primaryBuyUrl = '';
+for (const a of merchantLinks) {
+  const href = a.href || a.getAttribute('href') || '';
+  if (!href) continue;
+  if (!primaryBuyUrl && !/chromewebstore|google\.com\/chrome|twitter|x\.com|instagram|facebook|tiktok|t\.me|telegram/i.test(href)) {
+    primaryBuyUrl = href;
+  }
+  let row = a;
+  for (let i = 0; i < 4 && row && row.parentElement; i++) {
+    const p = row.parentElement;
+    const t = txtClean(p.innerText || '');
+    if (/\bAED\b/i.test(t) && t.length <= 240) {
+      row = p;
+      break;
+    }
+    row = p;
+  }
+  const rowText = txtClean(row.innerText || a.innerText || '');
+  if (/\bAED\b/i.test(rowText) && rowText.length <= 260) {
+    const key = rowText.slice(0, 90);
+    if (!seenOffer.has(key)) {
+      seenOffer.add(key);
+      offers.push({ text: rowText, href });
+    }
+  }
 }
-if (target && isVisible(target)) {
-    target.scrollIntoView({ behavior: 'instant', block: 'center' });
-    target.click();
-    return (target.innerText || target.getAttribute('aria-label') || 'next').trim();
-}
-return '';
-"""
 
-JS_PAGE_DIAGNOSTICS = r"""
-const bodyText = document.body?.innerText || '';
-const aedCount = (bodyText.match(/[\d,]+(?:\.\d{1,2})?\s*AED/gi) || []).length;
-const buttons = Array.from(document.querySelectorAll('button, nav a, [class*="pag"] a, [class*="pag"] button'))
-    .filter(el => el.offsetParent !== null)
-    .map(el => (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' '))
-    .filter(t => t && t.length <= 40);
+// Also scan table rows / list items that show store comparisons even without direct outbound <a>
+document.querySelectorAll('table tr, [class*="store"], [class*="offer"], [class*="compare"], li').forEach(el => {
+  const t = txtClean(el.innerText || '');
+  if (t.length >= 8 && t.length <= 180 && /\bAED\b/i.test(t)) {
+    const key = t.slice(0, 90);
+    if (!seenOffer.has(key)) {
+      seenOffer.add(key);
+      const a = el.querySelector('a[href]');
+      const href = a ? (a.href || a.getAttribute('href') || '') : '';
+      offers.push({ text: t, href });
+    }
+  }
+});
+
+// 5. Promo / coupon codes near copy buttons or code chips
+const promoCandidates = [];
+document.querySelectorAll('code, [class*="coupon"], [class*="promo"], [class*="code"], button').forEach(el => {
+  const t = txtClean(el.innerText || el.textContent || '');
+  if (t.length >= 4 && t.length <= 80 && /(?:code|coupon|copy|copied|off|خصم|كوبون)/i.test(t)) {
+    promoCandidates.push(t);
+  }
+});
+
+// 6. Product description / notes paragraphs
+const noteParagraphs = [];
+const seenNote = new Set();
+document.querySelectorAll('main p, article p, [class*="note"] p, [class*="note"], [class*="summary"], [class*="desc"]').forEach(el => {
+  const t = txtClean(el.innerText || el.textContent || '');
+  if (t.length >= 25 && t.length <= 280 && !seenNote.has(t)) {
+    if (!/add to chrome|sign in|cookie|privacy policy|terms of service|all rights reserved/i.test(t)) {
+      seenNote.add(t);
+      noteParagraphs.push(t);
+    }
+  }
+});
+
 return {
-    aedCount,
-    uniqueButtons: Array.from(new Set(buttons)).slice(0, 25),
-    scrollHeight: document.body?.scrollHeight || 0
+  title,
+  image: mainImg,
+  old_text: oldText,
+  buy_url: primaryBuyUrl,
+  lines: lines.slice(0, 140),
+  offers: offers.slice(0, 20),
+  promo_candidates: promoCandidates.slice(0, 15),
+  note_paragraphs: noteParagraphs.slice(0, 6),
 };
 """
 
 
-def is_cloudflare_page(title: str, body: str) -> bool:
-    t = (title or "").lower()
-    b = (body or "").lower()
-    return (
-        "just a moment" in t
-        or "attention required" in t
-        or "performing security verification" in b
-        or "verify you are human" in b
-        or ("cloudflare" in b and "ray id" in b)
+# --------------------------------------------------------------------------- #
+# Parsing Scraped Cards & Enriched Product Details
+# --------------------------------------------------------------------------- #
+def parse_listing_card(raw: dict) -> Deal | None:
+    url = canonical_product_url(raw.get("href"))
+    if not url:
+        return None
+
+    raw_text = raw.get("text") or ""
+    lines = [clean_text(ln) for ln in raw_text.splitlines() if clean_text(ln)]
+
+    title = clean_text(raw.get("title")) or clean_text(raw.get("img_alt"))
+    if len(title) < 6:
+        for ln in lines:
+            if len(ln) >= 10 and not _TEXT_PRICE_RE.search(ln) and not re.match(r"^(?:[-−]?\d+%|new|hot|deal|save)\b", ln, re.I):
+                title = ln
+                break
+    if len(title) < 4:
+        return None
+    title = title[:170]
+
+    # Collect AED prices line by line (never crossing newlines)
+    prices: list[float] = []
+    for ln in lines:
+        if re.search(r"\b(?:save|resale|profit|cheaper|lowest|avg|average|high)\b", ln, re.I):
+            continue
+        prices.extend(extract_prices_in_line(ln))
+    if not prices:
+        for ln in lines:
+            prices.extend(extract_prices_in_line(ln))
+
+    price = prices[0] if prices else None
+    old_price = parse_price(raw.get("old_text"))
+    if old_price is None and price and len(prices) >= 2:
+        higher = [p for p in prices[1:] if p > price * 1.03]
+        if higher:
+            old_price = max(higher)
+    if old_price and price and old_price <= price:
+        old_price = None
+
+    discount_pct = None
+    if price and old_price and old_price > price:
+        discount_pct = round((1 - price / old_price) * 100, 1)
+    else:
+        m = _PCT_RE.search(raw_text.translate(_AR_DIGITS))
+        if m:
+            val = next((g for g in m.groups() if g), None)
+            if val:
+                discount_pct = float(val)
+
+    store = detect_store_in_text(raw_text)
+    image = raw.get("image") or ""
+    if image and not image.startswith("http"):
+        image = urljoin(BASE_URL, image)
+
+    return Deal(
+        key=deal_key(url),
+        url=url,
+        title=title,
+        price=price,
+        old_price=old_price,
+        discount_pct=discount_pct,
+        store=store,
+        image=image if image.startswith("http") else "",
     )
 
 
-def has_deals_loaded(sb) -> bool:
+def apply_enrichment(d: Deal, data: dict) -> None:
+    if not isinstance(data, dict):
+        return
+
+    real_title = clean_text(data.get("title"))
+    if len(real_title) >= 6:
+        d.title = real_title[:180]
+
+    img = (data.get("image") or "").strip()
+    if img.startswith("http"):
+        d.image = img
+
+    buy_url = (data.get("buy_url") or "").strip()
+    if buy_url.startswith("http"):
+        d.buy_url = buy_url
+
+    lines = [clean_text(x) for x in (data.get("lines") or []) if clean_text(x)]
+
+    # 1. Cross-store offers
+    offers_by_store: dict[str, StoreOffer] = {}
+    for row in data.get("offers") or []:
+        t = clean_text(row.get("text"))
+        st = detect_store_in_text(t)
+        if not st:
+            continue
+        ps = extract_prices_in_line(t)
+        if not ps:
+            continue
+        p_val = min(ps)
+        href = (row.get("href") or "").strip()
+        if href and "desertracker.com" in href.lower():
+            href = ""
+        prev_off = offers_by_store.get(st)
+        if prev_off is None or p_val < prev_off.price:
+            offers_by_store[st] = StoreOffer(store=st, price=p_val, url=href)
+
+    # Fallback: pair adjacent store-name line + AED price line
+    for i, ln in enumerate(lines):
+        st = detect_store_in_text(ln)
+        if not st or len(ln) > 70 or st in offers_by_store:
+            continue
+        ps = extract_prices_in_line(ln)
+        if not ps and i + 1 < len(lines):
+            ps = extract_prices_in_line(lines[i + 1])
+        if ps:
+            offers_by_store[st] = StoreOffer(store=st, price=min(ps))
+
+    d.store_offers = sorted(offers_by_store.values(), key=lambda o: o.price)[:8]
+    if d.store_offers:
+        cheapest = d.store_offers[0]
+        if d.price is None or cheapest.price < d.price * 0.99:
+            d.price = cheapest.price
+        if not d.store:
+            d.store = cheapest.store
+
+    # 2. Old price refinement
+    old_p = parse_price(data.get("old_text"))
+    if old_p and d.price and old_p > d.price:
+        d.old_price = old_p
+        d.discount_pct = round((1 - d.price / old_p) * 100, 1)
+
+    # 3. Promo / coupon codes (e.g. DTRK10)
+    codes: list[str] = []
+    seen_codes: set[str] = set()
+    noise_words = {"AED", "COPIED", "COPY", "CODE", "COUPON", "PROMO", "SHOP", "FREE", "SALE", "DEAL", "SAVE", "OFF", "HTTPS", "HTTP", "HTML", "CHROME"}
+    for cand in list(data.get("promo_candidates") or []) + [ln for ln in lines if re.search(r"code|coupon|copied|promo|خصم|كوبون", ln, re.I)]:
+        for m in _PROMO_CODE_RE.finditer(cand):
+            token = m.group(0)
+            if token in noise_words or token.isdigit() or token in seen_codes:
+                continue
+            if re.search(r"[A-Z]", token) and (re.search(r"\d", token) or len(token) >= 5):
+                seen_codes.add(token)
+                codes.append(token)
+    d.promo_codes = codes[:4]
+
+    # 4. Resale / savings lines & historical price stats
+    resale_lines: list[str] = []
+    stats_lines: list[str] = []
+    for ln in lines:
+        if len(ln) < 6 or len(ln) > 140:
+            continue
+        if re.search(r"\b(?:resale|resell|profit|save\s+aed|savings|cheaper\s+by|below\s+market)\b", ln, re.I):
+            if ln not in resale_lines:
+                resale_lines.append(ln)
+        elif re.search(r"\b(?:all[- ]time\s+low|lowest|average|avg\s*price|highest|typical|retail\s*price)\b", ln, re.I) and re.search(r"\d", ln):
+            if ln not in stats_lines:
+                stats_lines.append(ln)
+    d.resale_lines = resale_lines[:3]
+    d.price_stats = stats_lines[:3]
+
+    # 5. Clean notes
+    notes: list[str] = []
+    for p in data.get("note_paragraphs") or []:
+        c = clean_text(p)
+        if c and c != d.title and c not in notes:
+            notes.append(c[:220])
+    d.notes = notes[:2]
+    d.enriched = True
+
+
+# --------------------------------------------------------------------------- #
+# Scraping Workflow (Homepage + /prices + Product Enrichment)
+# --------------------------------------------------------------------------- #
+def scan_listing_url(sb, url: str, cfg: Config, first_load: bool) -> list[Deal]:
+    deals: dict[str, Deal] = {}
+    for attempt in range(1, cfg.page_retries + 1):
+        try:
+            log.info(f"Scanning {url} with UC Mode (attempt {attempt})")
+            open_url(sb, url, first_load=(first_load and attempt == 1))
+            if not wait_for_aed_content(sb, timeout_s=22.0):
+                raise RuntimeError("Timed out waiting for AED prices to load")
+            log.info("Deals loaded successfully (AED prices detected).")
+
+            if cfg.debug_mode:
+                dbg = eval_js(sb, JS_DEBUG_PAGE_STATS, default={}) or {}
+                log.info(
+                    f"DEBUG Page | url={dbg.get('url')} | AED mentions: {dbg.get('aedMentions')} | "
+                    f"scrollHeight: {dbg.get('scrollHeight')} | buttons/nav: {dbg.get('buttons')}"
+                )
+
+            stale_scrolls = 0
+            for scroll_idx in range(1, cfg.max_scrolls + 1):
+                raw_cards = eval_js(sb, JS_EXTRACT_CARDS, default=[]) or []
+                added = 0
+                for raw in raw_cards:
+                    d = parse_listing_card(raw)
+                    if d is None:
+                        continue
+                    prev = deals.get(d.key)
+                    if prev is None:
+                        deals[d.key] = d
+                        added += 1
+                    elif prev.price is None and d.price is not None:
+                        deals[d.key] = d
+
+                if scroll_idx == 1:
+                    log.info(f"Page 1: extracted {len(raw_cards)} cards (cumulative unique: {len(deals)})")
+
+                if added == 0:
+                    stale_scrolls += 1
+                    click_res = eval_js(sb, JS_CLICK_LOAD_MORE, default={}) or {}
+                    if click_res.get("clicked"):
+                        log.info(f"Clicked pagination/load-more button: {click_res.get('label')}")
+                        smart_sleep(sb, 2.5)
+                        stale_scrolls = 0
+                        continue
+                else:
+                    stale_scrolls = 0
+
+                if stale_scrolls >= 3:
+                    break
+
+                eval_js(sb, "window.scrollBy(0, 1400); return true;")
+                smart_sleep(sb, random.uniform(0.9, 1.4))
+
+            return list(deals.values())
+        except Exception as e:
+            log.warning(f"Scan attempt {attempt} failed for {url}: {e}")
+            if attempt < cfg.page_retries:
+                smart_sleep(sb, 3.0 * attempt)
+    return list(deals.values())
+
+
+def enrich_deal_page(sb, d: Deal) -> bool:
     try:
-        return bool(
-            sb.execute_script(
-                "return Boolean(document.body && /\\d[\\d.,]*\\s*AED/i.test(document.body.innerText || ''));"
-            )
+        open_url(sb, d.url, first_load=False)
+        wait_for_aed_content(sb, timeout_s=15.0)
+        smart_sleep(sb, 1.0)
+        data = eval_js(sb, JS_ENRICH_PRODUCT, default=None)
+        if not data:
+            return False
+        apply_enrichment(d, data)
+        log.info(
+            f"Enriched {d.key} -> offers={len(d.store_offers)}, codes={len(d.promo_codes)}, "
+            f"resale={len(d.resale_lines)}, notes={len(d.notes)}"
         )
-    except Exception:
+        return True
+    except Exception as e:
+        log.warning(f"Failed to enrich {d.url}: {e}")
         return False
 
 
-def wait_past_cloudflare(sb, rounds: int = 6) -> bool:
-    for wait_round in range(rounds):
-        if has_deals_loaded(sb):
-            return True
-        title = sb.get_title() or ""
-        body = sb.execute_script("return (document.body?.innerText || '').slice(0, 500);") or ""
-        if is_cloudflare_page(title, body):
-            log.info(f"Cloudflare challenge detected (round {wait_round + 1}/{rounds}); attempting bypass...")
-            try:
-                sb.uc_gui_click_captcha()
-            except Exception as ce:
-                log.warning(f"uc_gui_click_captcha note: {ce}")
-            sb.sleep(5)
-        else:
-            sb.sleep(2.5)
-    return has_deals_loaded(sb)
-
-
-def scrape_listing_in_session(sb, cfg: Config) -> list[Deal]:
-    all_raw_items: list[dict] = []
-
-    for attempt in range(1, cfg.page_retries + 1):
-        try:
-            log.info(f"Scanning {cfg.target_url} with UC Mode (attempt {attempt})")
-            sb.uc_open_with_reconnect(cfg.target_url, reconnect_time=6)
-            sb.sleep(3)
-
-            if not wait_past_cloudflare(sb, rounds=6):
-                title = sb.get_title() or ""
-                log.warning(f"Deals did not load on attempt {attempt} | Title: {title!r}")
-                continue
-
-            log.info("Deals loaded successfully (AED prices detected).")
-
-            if cfg.debug:
-                diag = sb.execute_script(JS_PAGE_DIAGNOSTICS) or {}
-                log.info(
-                    f"DEBUG Page 1 | AED mentions: {diag.get('aedCount')} | "
-                    f"scrollHeight: {diag.get('scrollHeight')} | "
-                    f"buttons/nav: {diag.get('uniqueButtons')}"
-                )
-
-            prev_sig = None
-            for page_num in range(1, cfg.max_pages + 1):
-                last_height = 0
-                for _ in range(cfg.max_scrolls):
-                    sb.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-                    sb.sleep(random.uniform(1.0, 1.5))
-
-                    clicked_more = sb.execute_script(JS_CLICK_LOAD_MORE) or ""
-                    if clicked_more:
-                        log.info(f"Page {page_num}: clicked '{clicked_more}'")
-                        sb.sleep(random.uniform(1.8, 2.5))
-                        last_height = sb.execute_script("return document.body.scrollHeight;") or 0
-                        continue
-
-                    new_height = sb.execute_script("return document.body.scrollHeight;") or 0
-                    if new_height == last_height:
-                        break
-                    last_height = new_height
-
-                page_items = sb.execute_script(JS_EXTRACT_DEALS) or []
-                sig = tuple((it.get("title", ""), it.get("price_str", "")) for it in page_items[:3])
-                if page_num > 1 and sig == prev_sig:
-                    log.info(f"Page {page_num} content unchanged; stopping pagination.")
-                    break
-                prev_sig = sig
-
-                all_raw_items.extend(page_items)
-                log.info(f"Page {page_num}: extracted {len(page_items)} cards (cumulative raw: {len(all_raw_items)})")
-
-                if page_num < cfg.max_pages:
-                    next_clicked = sb.execute_script(JS_CLICK_NEXT_PAGE) or ""
-                    if not next_clicked:
-                        break
-                    log.info(f"Page {page_num}: clicked pagination '{next_clicked}' -> page {page_num + 1}")
-                    sb.sleep(random.uniform(2.2, 3.2))
-
-            if all_raw_items:
-                break
-            log.warning("0 items extracted on this attempt.")
-        except Exception as e:
-            log.warning(f"Attempt {attempt} failed: {e}")
-            if attempt < cfg.page_retries:
-                time.sleep(random.uniform(3, 5))
-
-    deals: list[Deal] = []
-    seen_keys: set[str] = set()
-    for item in all_raw_items:
-        price = parse_price(item.get("price_str"))
-        if price is None:
-            continue
-
-        title = (item.get("title") or "").strip()
-        store = (item.get("store") or "").strip()
-        full_url = urljoin(cfg.target_url, item["href"]) if item.get("href") else cfg.target_url
-        full_img = urljoin(cfg.target_url, item["img_src"]) if item.get("img_src") else ""
-        if full_img and not full_img.startswith("http"):
-            full_img = ""
-
-        key = make_product_key(full_url, store, title)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-
-        deals.append(
-            Deal(
-                key=key,
-                title=title[:180],
-                store=store[:80],
-                price=price,
-                low_price=parse_price(item.get("low_str")),
-                high_price=parse_price(item.get("high_str")),
-                badge=(item.get("badge") or "").strip()[:120],
-                url=full_url,
-                image=full_img,
-            )
-        )
-
-    log.info(f"Extracted {len(deals)} unique deals from DeserTracker listing.")
-    return deals
-
-
-def enrich_deal_details(sb, d: Deal, cfg: Config) -> None:
-    if not is_product_detail_url(d.url, cfg.target_url):
-        return
-
-    try:
-        sb.open(d.url)
-        sb.sleep(random.uniform(1.6, 2.4))
-
-        if not has_deals_loaded(sb):
-            title = sb.get_title() or ""
-            body = sb.execute_script("return (document.body?.innerText || '').slice(0, 400);") or ""
-            if is_cloudflare_page(title, body):
-                sb.uc_open_with_reconnect(d.url, reconnect_time=5)
-                wait_past_cloudflare(sb, rounds=4)
-
-        info = sb.execute_script(JS_EXTRACT_PRODUCT_DETAILS) or {}
-        if not info:
-            return
-
-        if info.get("title"):
-            d.title = info["title"].strip()[:180]
-        if info.get("image") and info["image"].startswith("http"):
-            d.image = info["image"].strip()
-        if info.get("store"):
-            d.store = info["store"].strip()[:80]
-
-        d.tracked_by = (info.get("tracked_by") or "").strip()
-        d.price_checked = (info.get("price_checked") or "").strip()
-        d.stock_status = (info.get("stock_status") or "").strip()
-
-        ln_price = parse_price(info.get("like_new_price"))
-        if ln_price:
-            d.like_new_price = ln_price
-            d.like_new_note = (info.get("like_new_note") or "").strip()[:80]
-            if info.get("like_new_url"):
-                d.like_new_url = urljoin(d.url, info["like_new_url"])
-
-        if info.get("buy_url"):
-            d.buy_url = urljoin(d.url, info["buy_url"])
-        d.buy_label = (info.get("buy_label") or "").strip()[:60]
-
-        if info.get("compare_url"):
-            d.compare_url = urljoin(d.url, info["compare_url"])
-
-        raw_others = info.get("other_platforms") or []
-        parsed_others: list[PlatformOffer] = []
-        seen_op: set[tuple[str, float]] = set()
-        for op in raw_others:
-            op_price = parse_price(op.get("price_str"))
-            op_store = (op.get("store") or "").strip()
-            if not op_price or not op_store:
-                continue
-            sig = (op_store.lower(), op_price)
-            if sig in seen_op:
-                continue
-            seen_op.add(sig)
-            op_url = urljoin(d.url, op["href"]) if op.get("href") else ""
-            parsed_others.append(
-                PlatformOffer(
-                    store=op_store[:50],
-                    price=op_price,
-                    checked=(op.get("checked") or "").strip()[:50],
-                    url=op_url,
-                )
-            )
-        parsed_others.sort(key=lambda x: x.price)
-        d.other_platforms = parsed_others[:4]
-        d.enriched = True
-
-        log.info(
-            f"  Enriched: {d.title[:45]} | store={d.store} | "
-            f"like_new={d.like_new_price} | others={len(d.other_platforms)} | buy_url={'yes' if d.buy_url else 'no'}"
-        )
-    except Exception as e:
-        log.warning(f"Failed to enrich {d.url}: {e}")
-
-
 # --------------------------------------------------------------------------- #
-# Telegram Formatting & Sender
+# Telegram Formatting & Delivery
 # --------------------------------------------------------------------------- #
-def format_deal_message(d: Deal, status: str, old_price: float | None = None) -> str:
+def format_deal_message(d: Deal) -> str:
     esc = html.escape
-
-    if status == "NEW":
-        header = "🔥 <b>عرض جديد على DeserTracker</b>"
-        price_lines = [f"💰 السعر الحالي: <b>AED {d.price:,.2f}</b>"]
+    if d.alert_kind == "drop":
+        header = "📉🔥 <b>تخفيض جديد على DeserTracker!</b>"
+    elif d.alert_kind == "increase":
+        header = "📈 <b>تحديث سعر (ارتفع) — DeserTracker</b>"
+    elif d.alert_kind == "forced":
+        header = "🔎 <b>تفاصيل العرض الكاملة — DeserTracker</b>"
     else:
-        prev = old_price if old_price is not None else d.price
-        diff = round(d.price - prev, 2)
-        pct = round((abs(diff) / prev) * 100, 1) if prev > 0 else 0.0
-        if diff < 0:
-            header = f"📉🔥 <b>انخفاض سعر على DeserTracker (-{pct:g}%)</b>"
-            delta_line = f"🔻 نزل بمقدار: <b>AED {abs(diff):,.2f}</b>"
+        header = "🆕🔥 <b>عرض جديد على DeserTracker UAE</b>"
+
+    lines = [header, "", f"📦 <b>{esc(d.title)}</b>"]
+
+    if d.price is not None:
+        if d.old_price and d.old_price > d.price:
+            saved = round(d.old_price - d.price, 2)
+            pct = d.discount_pct or round((saved / d.old_price) * 100, 1)
+            lines.append(f"💵 السعر قبل: <s>AED {d.old_price:,.2f}</s>")
+            lines.append(f"💰 السعر الحالي: <b>AED {d.price:,.2f}</b>")
+            lines.append(f"💸 التوفير: <b>{pct:g}%</b> (AED {saved:,.2f})")
         else:
-            header = f"📈 <b>تغيير في السعر على DeserTracker (+{pct:g}%)</b>"
-            delta_line = f"🔺 ارتفع بمقدار: <b>AED {abs(diff):,.2f}</b>"
-        price_lines = [
-            f"💵 السعر السابق: <s>AED {prev:,.2f}</s>",
-            f"💰 السعر الجديد: <b>AED {d.price:,.2f}</b>",
-            delta_line,
-        ]
+            lines.append(f"💰 السعر الحالي: <b>AED {d.price:,.2f}</b>")
+            if d.discount_pct:
+                lines.append(f"🏷️ الخصم: <b>{d.discount_pct:g}%</b>")
+    if d.store:
+        lines.append(f"🏪 أرخص متجر: <b>{esc(d.store)}</b>")
 
-    store_line = f"🏪 المتجر: <b>{esc(d.store or 'UAE Store')}</b>"
-    if d.tracked_by:
-        store_line += f"  |  👥 يتابعه {esc(d.tracked_by)}"
+    if d.prev_price is not None and d.price is not None and abs(d.price - d.prev_price) >= 0.01:
+        diff = d.price - d.prev_price
+        pct_c = abs(diff) / d.prev_price * 100.0
+        if diff < 0:
+            lines.append(f"📊 مقارنة بآخر رصد: كان AED {d.prev_price:,.2f} ← <b>نزل AED {abs(diff):,.2f} (-{pct_c:.1f}%)</b>")
+        else:
+            lines.append(f"📊 مقارنة بآخر رصد: كان AED {d.prev_price:,.2f} ← زاد AED {diff:,.2f} (+{pct_c:.1f}%)")
+    if d.min_price is not None and d.price is not None and d.price < d.min_price * 0.995:
+        lines.append("🏆 <b>أقل سعر متسجل للمنتج في القاعدة!</b>")
 
-    lines = [
-        header,
-        "",
-        store_line,
-        f"📦 <b>{esc(d.title)}</b>",
-        *price_lines,
-    ]
-
-    if d.low_price is not None and d.high_price is not None:
-        lines.append(f"📊 النطاق السعري: Low AED {d.low_price:,.2f} — High AED {d.high_price:,.2f}")
-    if d.badge:
-        lines.append(f"✨ <i>{esc(d.badge)}</i>")
-
-    meta_parts = []
-    if d.stock_status == "in_stock":
-        meta_parts.append("✅ متوفر في المخزون")
-    elif d.stock_status == "out_of_stock":
-        meta_parts.append("⚠️ غير متوفر حالياً")
-    if d.price_checked:
-        meta_parts.append(f"🕒 {esc(d.price_checked)}")
-    if meta_parts:
-        lines.append("  |  ".join(meta_parts))
-
-    # عرض Like New / Amazon Resale إن وُجد
-    if d.like_new_price is not None:
-        ln_line = f"♻️ <b>Like New:</b> AED {d.like_new_price:,.2f}"
-        if d.like_new_note:
-            ln_line += f" ({esc(d.like_new_note)})"
-        if d.like_new_url:
-            ln_line += f' — <a href="{esc(d.like_new_url, quote=True)}">فتح عرض Like New</a>'
-        lines.append(ln_line)
-
-    # مقارنة الأسعار على المنصات الأخرى
-    if d.other_platforms:
+    if len(d.store_offers) >= 2:
         lines.append("")
-        lines.append("🔎 <b>مقارنة على منصات أخرى:</b>")
-        for op in d.other_platforms:
-            store_txt = (
-                f'<a href="{esc(op.url, quote=True)}">{esc(op.store)}</a>'
-                if op.url
-                else esc(op.store)
-            )
-            diff_note = ""
-            if op.price < d.price - 0.01:
-                save_amt = round(d.price - op.price, 2)
-                diff_note = f" <b>(أرخص بـ AED {save_amt:,.2f} 🔥)</b>"
-            lines.append(f"• {store_txt}: <b>AED {op.price:,.2f}</b>{diff_note}")
+        lines.append("⚖️ <b>مقارنة الأسعار بين المتاجر:</b>")
+        for off in d.store_offers[:5]:
+            diff_txt = ""
+            if d.price and off.price > d.price * 1.01:
+                diff_txt = f" (+AED {off.price - d.price:,.2f})"
+            if off.url:
+                lines.append(f'• <a href="{esc(off.url, quote=True)}">{esc(off.store)}</a>: <b>AED {off.price:,.2f}</b>{diff_txt}')
+            else:
+                lines.append(f"• {esc(off.store)}: <b>AED {off.price:,.2f}</b>{diff_txt}")
 
-    # الروابط السفلية (الشراء المباشر + صفحة التتبع)
-    link_parts = []
+    if d.promo_codes:
+        codes_html = " | ".join(f"<code>{esc(c)}</code>" for c in d.promo_codes)
+        lines.append(f"🎟️ أكواد خصم متاحة: {codes_html}")
+
+    if d.resale_lines:
+        lines.append("💎 " + esc(" | ".join(d.resale_lines[:2])[:180]))
+
+    if d.price_stats:
+        lines.append("📌 " + esc(" | ".join(d.price_stats[:2])[:180]))
+
+    if d.notes:
+        lines.append(f"📝 {esc(d.notes[0][:200])}")
+
+    links_row = [f'🔎 <a href="{esc(d.url, quote=True)}">صفحة المقارنة على DeserTracker</a>']
     if d.buy_url:
-        btn_txt = esc(d.buy_label) if d.buy_label else f"الشراء من {esc(d.store or 'المتجر')}"
-        link_parts.append(f'🛒 <a href="{esc(d.buy_url, quote=True)}">{btn_txt}</a>')
-    link_parts.append(f'📈 <a href="{esc(d.url, quote=True)}">صفحة التتبع</a>')
-
-    lines += ["", "  |  ".join(link_parts)]
+        links_row.append(f'🛒 <a href="{esc(d.buy_url, quote=True)}">الذهاب للمتجر مباشرة</a>')
+    lines += ["", "  |  ".join(links_row)]
     return "\n".join(lines)
 
 
@@ -918,129 +991,158 @@ class Telegram:
             try:
                 r = self.s.post(f"{self.base}/{method}", data=data, timeout=20)
                 if r.status_code == 429:
-                    retry_after = min(int(r.json().get("parameters", {}).get("retry_after", 5)), 60)
-                    log.warning(f"Telegram 429 rate limit; sleeping {retry_after}s")
-                    time.sleep(retry_after)
+                    wait = int(r.json().get("parameters", {}).get("retry_after", 5))
+                    time.sleep(min(wait, 60))
                     continue
                 if r.ok:
                     return True
-                log.warning(f"Telegram {method} failed: HTTP {r.status_code} {r.text[:160]}")
+                log.warning(f"Telegram {method} failed: HTTP {r.status_code} {r.text[:180]}")
                 return False
             except requests.RequestException as e:
                 log.warning(f"Telegram {method} network error: {type(e).__name__}")
                 time.sleep(2 * attempt)
         return False
 
-    def send_text(self, text: str, disable_preview: bool = False) -> bool:
+    def send_deal(self, d: Deal) -> bool:
+        text = format_deal_message(d)
         if self.cfg.dry_run:
             print("---- [dry-run] ----\n" + text + "\n")
             return True
+        if d.image and len(text) <= 1000:
+            if self._post(
+                "sendPhoto",
+                {"chat_id": self.cfg.telegram_chat_id, "photo": d.image, "caption": text, "parse_mode": "HTML"},
+            ):
+                return True
         return self._post(
             "sendMessage",
             {
                 "chat_id": self.cfg.telegram_chat_id,
                 "text": text,
                 "parse_mode": "HTML",
-                "disable_web_page_preview": "true" if disable_preview else "false",
+                "disable_web_page_preview": "false",
             },
         )
-
-    def send_deal(self, d: Deal, status: str, old_price: float | None = None) -> bool:
-        text = format_deal_message(d, status=status, old_price=old_price)
-        if self.cfg.dry_run:
-            return self.send_text(text)
-        # حد تعليق الصورة في تليجرام 1024 حرفاً
-        if d.image and len(text) <= 1020:
-            if self._post(
-                "sendPhoto",
-                {
-                    "chat_id": self.cfg.telegram_chat_id,
-                    "photo": d.image,
-                    "caption": text,
-                    "parse_mode": "HTML",
-                },
-            ):
-                return True
-        return self.send_text(text)
 
 
 # --------------------------------------------------------------------------- #
 # Main Orchestrator
 # --------------------------------------------------------------------------- #
+def classify_deal(d: Deal, prev, cfg: Config) -> str:
+    """Return 'new' | 'drop' | 'increase' | '' (skip)."""
+    if prev is None:
+        return "new"
+    prev_p = prev["last_price"]
+    if d.price is None or prev_p is None:
+        return ""
+    diff = d.price - float(prev_p)
+    if abs(diff) < cfg.min_change_aed:
+        return ""
+    if diff < 0:
+        return "drop"
+    if diff > 0 and cfg.notify_on_price_increase:
+        return "increase"
+    return ""
+
+
 def run(cfg: Config) -> int:
     store = Store(cfg.db_path, read_only=cfg.dry_run)
     tg = Telegram(cfg)
     now = time.time()
-    use_xvfb = sys.platform.startswith("linux")
 
     try:
-        store.prune(now, days=180)
-        first_run_seed = cfg.seed_on_first_run and store.is_empty()
-        if first_run_seed:
-            log.info("SEED_ON_FIRST_RUN=true on empty DB: recording current deals without sending alerts.")
+        store.migrate_existing_tables(now)
+        is_empty_db = store.count_deals() == 0
 
-        sent_new = 0
-        sent_changed = 0
+        # Single-URL manual re-enrich / re-send mode
+        if cfg.force_url:
+            clean_u = canonical_product_url(cfg.force_url) or cfg.force_url
+            d = Deal(key=deal_key(clean_u), url=clean_u, title=clean_u, price=None, alert_kind="forced")
+            with SB(uc=True, test=True, xvfb=cfg.use_xvfb) as sb:
+                open_url(sb, clean_u, first_load=True)
+                wait_for_aed_content(sb, timeout_s=18.0)
+                smart_sleep(sb, 1.0)
+                data = eval_js(sb, JS_ENRICH_PRODUCT, default=None)
+                if data:
+                    apply_enrichment(d, data)
+            if tg.send_deal(d):
+                store.upsert_deal(d, time.time(), alerted=True)
+                store.commit()
+                log.info(f"Force-enriched and sent: {d.title}")
+                return 0
+            return 1
+
+        urls_to_scan = [cfg.target_url]
+        if cfg.scan_prices_page:
+            prices_url = f"{BASE_URL}/prices"
+            if prices_url.rstrip("/") != cfg.target_url.rstrip("/"):
+                urls_to_scan.append(prices_url)
+
+        all_deals_map: dict[str, Deal] = {}
+        pending: list[Deal] = []
         skipped_same = 0
-        failed_send = 0
-        sent_total = 0
 
-        with SB(uc=True, test=True, xvfb=use_xvfb, headless=False) as sb:
-            deals = scrape_listing_in_session(sb, cfg)
-            if not deals:
-                log.warning("No deals scraped this run.")
+        with SB(uc=True, test=True, xvfb=cfg.use_xvfb) as sb:
+            for idx, scan_url in enumerate(urls_to_scan):
+                found = scan_listing_url(sb, scan_url, cfg, first_load=(idx == 0))
+                for d in found:
+                    if d.key not in all_deals_map:
+                        all_deals_map[d.key] = d
+                    elif all_deals_map[d.key].price is None and d.price is not None:
+                        all_deals_map[d.key] = d
+                if idx + 1 < len(urls_to_scan):
+                    smart_sleep(sb, random.uniform(1.2, 2.2))
+
+            unique_deals = list(all_deals_map.values())
+            log.info(f"Extracted {len(unique_deals)} unique deals from DeserTracker listing.")
+
+            if is_empty_db and cfg.seed_on_first_run:
+                for d in unique_deals:
+                    store.upsert_deal(d, time.time(), alerted=False)
+                store.commit()
+                log.info(f"Seeded {len(unique_deals)} deals on first run (SEED_ON_FIRST_RUN=true). No alerts sent.")
                 return 0
 
-            # تحديد العروض التي تحتاج إرسالاً (جديدة أو تغيّر سعرها)
-            pending: list[tuple[Deal, str, float | None]] = []
-            for d in deals:
+            for d in unique_deals:
                 prev = store.get(d.key)
-                store.record_seen(d, now)
-
-                if prev is None or prev["last_alert_price"] is None:
-                    if first_run_seed:
-                        store.mark_alerted(d.key, d.price, now)
-                        continue
-                    pending.append((d, "NEW", None))
-                    continue
-
-                last_alert_price = float(prev["last_alert_price"])
-                if abs(d.price - last_alert_price) >= 0.01:
-                    should_notify = (d.price < last_alert_price) or cfg.notify_on_price_increase
-                    if should_notify and not first_run_seed:
-                        pending.append((d, "PRICE_CHANGED", last_alert_price))
-                    else:
-                        store.mark_alerted(d.key, d.price, now)
+                kind = classify_deal(d, prev, cfg)
+                if kind:
+                    d.alert_kind = kind
+                    if prev is not None:
+                        d.prev_price = prev["last_price"]
+                        d.min_price = prev["min_price"]
+                        d.max_price = prev["max_price"]
+                    pending.append(d)
                 else:
                     skipped_same += 1
-
+                    store.upsert_deal(d, time.time(), alerted=False)
             store.commit()
+
             log.info(f"Pending alerts to enrich & send: {len(pending)} (skipped same price: {skipped_same})")
 
-            # فتح صفحة كل عرض مستحق للإرسال فقط لجلب التفاصيل الكاملة ثم إرساله فوراً
-            for d, status, old_price in pending:
-                if cfg.max_alerts_per_run > 0 and sent_total >= cfg.max_alerts_per_run:
-                    break
+            to_process = pending[: cfg.max_alerts_per_run]
+            if cfg.enrich_details and to_process:
+                for d in to_process:
+                    enrich_deal_page(sb, d)
+                    smart_sleep(sb, random.uniform(0.8, 1.5))
 
-                if cfg.enrich_details:
-                    enrich_deal_details(sb, d, cfg)
-                    store.record_seen(d, now)
-
-                if tg.send_deal(d, status=status, old_price=old_price):
-                    store.mark_alerted(d.key, d.price, now)
-                    store.commit()
-                    sent_total += 1
-                    if status == "NEW":
-                        sent_new += 1
-                    else:
-                        sent_changed += 1
-                    time.sleep(1.1)
+        new_sent = 0
+        changed_sent = 0
+        failed_send = 0
+        for d in to_process:
+            if tg.send_deal(d):
+                if d.alert_kind == "new":
+                    new_sent += 1
                 else:
-                    failed_send += 1
+                    changed_sent += 1
+                store.upsert_deal(d, time.time(), alerted=True)
+                store.commit()
+                time.sleep(0.9)
+            else:
+                failed_send += 1
 
-        store.commit()
         log.info(
-            f"Done | new sent: {sent_new} | price-changed sent: {sent_changed} | "
+            f"Done | new sent: {new_sent} | price-changed sent: {changed_sent} | "
             f"skipped (same price): {skipped_same} | failed send: {failed_send}"
         )
         return 0
@@ -1050,12 +1152,13 @@ def run(cfg: Config) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="DeserTracker UAE Deals Hunter")
-    ap.add_argument("--dry-run", action="store_true", help="print messages without sending or writing DB")
-    ap.add_argument("--debug", action="store_true", help="log extra page diagnostics")
+    ap = argparse.ArgumentParser(description="DeserTracker UAE Smart Deal Hunter")
+    ap.add_argument("--dry-run", action="store_true", help="print Telegram messages without sending or writing DB")
+    ap.add_argument("--force-url", default="", help="enrich and send one specific DeserTracker /p/... URL")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    return run(Config.from_env(dry_run=args.dry_run, debug=args.debug))
+    cfg = Config.from_env(dry_run=args.dry_run, force_url=args.force_url)
+    return run(cfg)
 
 
 if __name__ == "__main__":
