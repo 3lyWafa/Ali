@@ -2,15 +2,26 @@ name: DeserTracker UAE Deals Hunter
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: '12,42 * * * *'
   workflow_dispatch:
+    inputs:
+      force_url:
+        description: 'Optional: Single DeserTracker /p/... URL to force enrich & send'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: desertracker-deals-hunter
+  cancel-in-progress: false
+
 jobs:
-  track-deals:
+  hunt-desertracker:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -19,34 +30,71 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
-      - name: Install system deps for Xvfb & GUI click
+      - name: Install system dependencies for UC Mode (xvfb)
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth python3-tk scrot
 
       - name: Install Python dependencies
         run: |
-          pip install requests seleniumbase pyautogui
+          pip install --upgrade seleniumbase requests
 
       - name: Run DeserTracker Hunter
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          NOTIFY_ON_PRICE_INCREASE: "true"
-          SEED_ON_FIRST_RUN: "false"
-          MAX_SCROLLS: "15"
-          DEBUG_MODE: "true"
-        run: python desertracker_hunter.py
-
-      - name: Commit and push updated SQLite DB
+          NOTIFY_ON_PRICE_INCREASE: 'true'
+          SEED_ON_FIRST_RUN: 'false'
+          SCAN_PRICES_PAGE: 'true'
+          ENRICH_DETAILS: 'true'
+          MAX_SCROLLS: '15'
+          MAX_ALERTS_PER_RUN: '25'
+          USE_XVFB: 'true'
+          DEBUG_MODE: 'true'
+          FORCE_URL: ${{ github.event.inputs.force_url }}
         run: |
+          if [ -n "$FORCE_URL" ]; then
+            python desertracker_hunter.py --force-url "$FORCE_URL"
+          else
+            python desertracker_hunter.py
+          fi
+
+      - name: Save updated desertracker_deals.db (conflict-safe)
+        if: always()
+        run: |
+          if [ ! -f desertracker_deals.db ]; then
+            echo "desertracker_deals.db not found, skipping."
+            exit 0
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add desertracker_deals.db
-          if ! git diff --staged --quiet; then
-            git commit -m "Update DeserTracker deals DB"
-            git pull --rebase
-            git push
-          fi
+
+          cp desertracker_deals.db /tmp/desertracker_deals.db
+
+          for i in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            cp /tmp/desertracker_deals.db desertracker_deals.db
+
+            if [ -z "$(git status --porcelain desertracker_deals.db)" ]; then
+              echo "No changes in desertracker_deals.db"
+              exit 0
+            fi
+
+            git add -f desertracker_deals.db
+            git commit -m "Update desertracker_deals.db [skip ci]"
+
+            if git push origin HEAD:main; then
+              echo "Saved desertracker_deals.db successfully."
+              exit 0
+            fi
+
+            echo "Push conflict (attempt $i/5), retrying..."
+            sleep $((i * 2))
+          done
+
+          echo "Failed to push desertracker_deals.db after 5 attempts."
+          exit 1
