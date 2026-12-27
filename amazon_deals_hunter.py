@@ -1,4 +1,3 @@
-```python
 #!/usr/bin/env python3
 """
 Amazon.ae Full-Tree Smart Deal Hunter — All 22 Departments + Dynamic Sub-Node Tree + Zero-Delay Dual Radar
